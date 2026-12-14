@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shortsmith"
+version = "0.1.0"
+description = "Raw footage in, finished YouTube Short out — a thin orchestrator over proven open-source video tools."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "shortsmith contributors" }]
+keywords = ["youtube", "shorts", "ffmpeg", "auto-editor", "captions", "tts"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Video :: Non-Linear Editor",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# Every entry is optional: the pipeline falls back to ffmpeg + SAPI when missing.
+recommended = [
+  "auto-editor>=24",   # dead-air cuts, EDL export
+  "edge-tts>=6",       # neural narration (network)
+]
+stt = ["faster-whisper>=1"]        # word-level transcripts / captioning
+scenes = ["scenedetect[opencv]>=0.6"]  # shot boundaries
+all = [
+  "auto-editor>=24",
+  "edge-tts>=6",
+  "faster-whisper>=1",
+  "scenedetect[opencv]>=0.6",
+]
+
+[project.scripts]
+shortsmith = "shortsmith.cli:main"
+
+[tool.setuptools]
+packages = ["shortsmith", "shortsmith.integrations"]
+
+[tool.setuptools.package-data]
+shortsmith = ["py.typed"]

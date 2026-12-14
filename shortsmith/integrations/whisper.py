@@ -36,7 +36,8 @@ def _faster(path: str | Path, model_size: str, device: str) -> dict:
         model = WhisperModel(model_size, device=device, compute_type=compute)
     except Exception:
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(str(path), word_timestamps=True, vad_filter=True)
+    audio = _audio_array(path)
+    segments, info = model.transcribe(audio if audio is not None else str(path), word_timestamps=True, vad_filter=True)
     words, chunks = [], []
     for seg in segments:
         chunks.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": seg.text.strip()})
@@ -88,3 +89,28 @@ def _has_cuda() -> bool:
             return ctranslate2.get_cuda_device_count() > 0
         except Exception:
             return False
+
+
+def _audio_array(path: str | Path):
+    """Decode to 16 kHz mono float32 with ffmpeg.
+
+    faster-whisper's bundled PyAV decoder breaks on some av releases; ffmpeg is
+    already a hard dependency here, so decode through it and pass an array.
+    Returns None when numpy is unavailable (caller falls back to the path).
+    """
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        return None
+    import subprocess
+
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
+            "-i", str(path), "-vn", "-f", "f32le", "-ac", "1", "-ar", "16000", "-",
+        ],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError("ffmpeg could not decode audio for transcription")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()

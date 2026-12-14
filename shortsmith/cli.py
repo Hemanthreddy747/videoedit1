@@ -87,8 +87,8 @@ def _init(args) -> int:
     if plan_path.exists():
         shutil.rmtree(build, ignore_errors=True)
 
-    settings = dict(args.setting or [])
     plan = Plan.create(name, raw, build)
+    _apply_overrides(plan, args.setting)
     _apply_overrides(plan, args.setting)
     if args.target:
         plan.settings["max_duration"] = float(args.target)
@@ -199,6 +199,7 @@ def _run(args) -> int:
         if code:
             return code
     plan = Plan.load(plan_path)
+    _apply_overrides(plan, args.setting)
 
     total = 7
     mode = "original" if args.original else "narrated"

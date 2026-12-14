@@ -10,6 +10,7 @@ dist/
 build/
 demo/
 out/
+raw/
 
 # render intermediates if they ever land outside build/
 *.trim.mp4

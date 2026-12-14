@@ -209,6 +209,17 @@ def run(
     elif mode == "narrated" and not story.get("lines"):
         story["lines"] = auto_lines(story["topic"], kw)
 
+    # Original mode: the transcript is the script. Use it for description/beats.
+    if mode == "original" and not story.get("lines"):
+        spoken = []
+        for src in plan.sources:
+            for seg in (src.get("transcript") or {}).get("segments") or []:
+                text = (seg.get("text") or "").strip()
+                if text:
+                    spoken.append(text)
+        if spoken:
+            story["lines"] = spoken
+
     if hook:
         story["hook"] = hook.strip()
     elif not story.get("hook"):
@@ -235,7 +246,15 @@ def run(
         for beat, text in zip(BEAT_LABELS, [*lead, *narration, story["cta"]])
         if text
     ]
-    assign_groups(plan)
+    if mode == "original":
+        # Captions come from the source transcript, so narration grouping would
+        # only mismatch spoken lines to shots. Keep one group per shot.
+        for idx, seg in enumerate(plan.timeline):
+            seg["group"] = f"g{idx + 1:02d}"
+            seg["line"] = ""
+        plan.data["groups"] = []
+    else:
+        assign_groups(plan)
     build_metadata(plan)
 
     plan.log_stage("script", f"mode={mode}, {len(story.get('lines') or [])} lines")

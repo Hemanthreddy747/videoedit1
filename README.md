@@ -216,6 +216,10 @@ It lives at `.opencode/skills/shortsmith/` and contains `SKILL.md` plus
 - **Loudness lands far from target** — check that the narration actually
   synthesised (`voice/line_*.wav`); a silent voice bed leaves only room tone.
   `shortsmith status -p <project>` shows coverage.
+- **`faster-whisper` fails with `metadata_errors`** — newer PyAV releases dropped
+  a parameter faster-whisper still passes. shortsmith decodes audio through
+  ffmpeg and hands off a float32 array, so this is already avoided; if you call
+  faster-whisper directly, pin `av<19` or decode the same way.
 - **PowerShell writes a BOM** into JSON/hand-edited files with `Set-Content
   -Encoding utf8`; shortsmith reads JSON as `utf-8-sig`, but other tools may not.
 - **Console output looks red** — auto-editor/ffmpeg write progress to stderr;

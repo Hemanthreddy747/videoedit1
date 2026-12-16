@@ -1,18 +1,10 @@
-# python
+.env
 __pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-dist/
-
-# generated project state (regenerate with `shortsmith init/demo`)
-build/
-demo/
-out/
-raw/
-
-# render intermediates if they ever land outside build/
-*.trim.mp4
-pass1.mp4
-timeline.mp4
+*.pyc
+output_short.mp4
+*.mp3
+.tmp/
+output/*
+!output/.gitkeep
+input/*
+!input/.gitkeep

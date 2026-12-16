@@ -1,234 +1,153 @@
-# shortsmith
+# Viral YouTube Short Generator
 
-**Raw footage in, finished YouTube Short out.**
+Turns a raw MP4 into a 9:16 YouTube Short with:
 
-`shortsmith` is a small, opinionated orchestrator that turns a folder of raw
-clips into a vertical YouTube Short — dead air removed, shots stitched, a hook
-and narration written, voice filled, captions burned in, loudness normalised,
-and QA'd against the numbers that actually matter.
+- **Dialogue transcription** (local, free) via `faster-whisper` (open-source Whisper) — no API key needed
+- **AI viral segment selection + hook** via any **OpenAI-compatible LLM API** (default: OpenCode Zen endpoint; configurable to OpenRouter/DeepSeek/Groq/etc.)
+- **Burned-in captions** (word-timed, bold, mobile-readable)
+- **Hook overlay** in the first seconds (attention grab)
+- **Auto zoom** (slow punch-in + gentle pulse for motion)
+- **Logo overlay** (optional)
+- Exports a ready-to-upload MP4 (1080x1920, H.264/AAC)
 
-It does **not** re-invent video editing. The hard parts are delegated to proven
-open-source projects; shortsmith is the thin glue that holds them together and
-makes the result look like a Short.
+## Setup
 
-```
-raw/*.mp4
-   │
-   ├─ analyze   probe + silence + shots + loudness      (ffmpeg, PySceneDetect)
-   ├─ cut       dead-air removal → EDL → segments        (auto-editor, ffmpeg)
-   ├─ script    hook, narration lines, title/caption     (built-in hook bank)
-   ├─ voice     TTS, fit each line to its beat           (edge-tts → SAPI → say)
-   ├─ captions  word-timed ASS karaoke + SRT             (faster-whisper optional)
-   ├─ render    reframe 9:16, stitch, mix, -14 LUFS      (ffmpeg/libass)
-   └─ qa        resolution, LUFS, true peak, safe zone   (built-in)
-```
+1. Install Python 3.10+ and [ffmpeg](https://ffmpeg.org/download.html) (ffmpeg must be on your PATH).
+2. Install deps:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Get an OpenCode Console API key: https://opencode.ai/console (Account -> Personal API keys)
+4. Create `.env`:
+   ```bash
+   copy .env.example .env
+   # edit .env and set AI_API_KEY=oc_sk_...
+   ```
 
-## Why another one?
+> Note: OpenCode docs state free-tier chat models are available from within OpenCode; external scripts may get HTTP 403 for free models. If that happens, switch `AI_BASE_URL`/`AI_LLM_MODEL` to a paid OpenCode model or to OpenRouter/DeepSeek/Groq in `.env`.
 
-Most "AI shorts" tools are a black box that re-encode everything twice and
-hand you a 500 MB file with burned-in mistakes. `shortsmith` keeps one editable
-state file (`plan.json`) so every stage is inspectable and re-runnable:
+## Usage
 
-```
-demo/build/demo/
-  plan.json          # sources, EDL, story, voice placements, captions, outputs
-  cut-report.md      # what was kept and what was thrown away
-  script.md          # hook + narration + metadata
-  captions.ass/.srt
-  out/<slug>.mp4     # final Short
-  out/<slug>-cover.jpg
-  out/QA.md          # pass/fail per check
-```
-
-Re-render without re-cutting, re-voice without re-rendering, or hand-edit the
-timeline in `plan.json` and run `render` again.
-
-## Requirements
-
-- Python 3.10+
-- **FFmpeg** and **ffprobe** on `PATH` (a build with `libx264`, `libass`,
-  `loudnorm`, `sidechaincompress`; the gyan.dev Windows build is fine)
-
-Everything else is optional and auto-detected:
-
-| Tool | Gives you | Install |
-| --- | --- | --- |
-| [auto-editor](https://github.com/WyattBlue/auto-editor) | better dead-air cuts (we parse its EDL) | `pip install auto-editor` |
-| [edge-tts](https://github.com/rany2/edge-tts) | natural neural narration | `pip install edge-tts` |
-| [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | word-accurate captions for original audio | `pip install faster-whisper` |
-| [PySceneDetect](https://github.com/Breakthrough/PySceneDetect) | shot boundaries for pacing | `pip install scenedetect[opencv]` |
-| [AI-Youtube-Shorts-Generator](https://github.com/Anil-matcha/AI-Youtube-Shorts-Generator) | long video → scored highlight clips | see below |
-
-With no optional tools, shortsmith still works: it falls back to ffmpeg
-`silencedetect` and Windows SAPI / macOS `say` for voice.
-
-## Install
+Put your raw video in `input/` (e.g. `input/raw.mp4`) and optionally your logo in `input/`.
 
 ```bash
-git clone <this repo> && cd shortsmith
-python -m venv .venv && .venv\Scripts\activate    # or: source .venv/bin/activate
-pip install -e ".[recommended]"
-shortsmith doctor
+python make_short.py --input input/raw.mp4 --logo input/logo.png --output output/short.mp4
 ```
 
-`doctor` prints a checklist of ffmpeg features and every integration, with the
-exact command to install whatever is missing.
+Options:
+- `--input, -i` (required): path to the raw MP4 video
+- `--output, -o`: output file (default: `output/short.mp4`)
+- `--logo, -l`: logo image (PNG recommended, optional)
+- `--duration, -d`: target short length in seconds (default: 45, max: 58)
+- `--no-llm`: skip AI segment picking; use first N seconds (debug)
+- `--no-captions`: disable burned-in captions (also skips word-timestamp transcription = much faster)
+- `--no-enhance`: disable auto color/temperature enhancement
+- `--workers N`: parallel transcription processes (0 = auto: 4 for medium/large, up to 7 for small/tiny)
 
-## Quickstart
+## Speed tips (CPU only)
+
+Transcription dominates runtime. To use more CPU and finish faster:
+
+1. Use `--no-captions` when you don't need subtitles — this skips word-level alignment.
+2. Add `--workers 6` (or higher) to spread transcription across cores. On a 14-core CPU this uses ~12 threads.
+   - With `medium`/`large` models keep `--workers 4` max (each model copy uses ~1.5 GB RAM).
+3. Set `AI_ASR_VAD=0` in `.env` to skip voice-activity detection (~25% faster, slightly less accurate in noisy audio).
+4. Set `AI_ASR_MODEL=small` in `.env` instead of `medium` for ~2x faster transcription (lower Telugu accuracy).
+5. Fastest option: use an online ASR API (`AI_ASR_MODE=api`) — no local CPU work at all.
+
+Example (fast, no captions, 6 workers):
+```bash
+python make_short.py --logo input/logo.png --output output/short.mp4 --duration 45 --no-zoom --keep-dimensions --multi-clip --no-hook --no-llm --no-captions --workers 6
+```
+
+## How it works
+
+1. Transcribes the video locally with `faster-whisper` (word-level timestamps, free/offline after model download).
+2. Sends the timestamped transcript to the configured LLM (OpenAI-compatible), which picks the most viral contiguous segment and writes a short hook line.
+3. Crops the selected segment to vertical 9:16 (face-aware center crop using OpenCV).
+4. Applies an auto-zoom (slow punch-in + pulse) for motion.
+5. Burns in word-timed captions and a hook banner, overlays your logo.
+6. Exports a 1080x1920 MP4 ready for YouTube Shorts.
+
+## Use any API (universal)
+
+Edit `.env` to point at any OpenAI-compatible provider:
+
+- **OpenCode Zen (default):** `AI_BASE_URL=https://opencode.ai/inference/openai/v1`, `AI_LLM_MODEL=big-pickle` (free in OpenCode; external scripts may need a paid/Go model)
+- **OpenRouter (universal, many free models):** `AI_BASE_URL=https://openrouter.ai/api/v1`, `AI_LLM_MODEL=qwen/qwen-2.5-7b-instruct:free`
+- **DeepSeek (Chinese, open-source):** `AI_BASE_URL=https://api.deepseek.com`, `AI_LLM_MODEL=deepseek-chat`
+- **Groq (free):** `AI_BASE_URL=https://api.groq.com/openai/v1`, `AI_LLM_MODEL=llama-3.3-70b-versatile`
+- **SiliconFlow (Chinese, free):** `AI_BASE_URL=https://api.siliconflow.cn/v1`, `AI_LLM_MODEL=Qwen/Qwen2.5-7B-Instruct`
+- **Any other OpenAI-compatible endpoint:** set `AI_BASE_URL`, `AI_API_KEY`, `AI_LLM_MODEL`
+
+Transcription is local by default (`AI_ASR_MODE=local`). To use an API for transcription instead, set `AI_ASR_MODE=api` and `AI_ASR_MODEL` (e.g. Groq `whisper-large-v3-turbo`).
+
+## Deploy online (Railway + HTTP API)
+
+The `Dockerfile` + `api.py` turn this into a web service: upload a video, poll a job, download the MP4.
+
+**Important:** Railway's CPU is weaker than a desktop. Keep `AI_ASR_MODE=api` so transcription runs on Groq instead of the container CPU, and use `--no-llm` (the API default).
+
+### 1. Deploy
+
+- Push this folder to GitHub.
+- In Railway: **New Project → Deploy from GitHub repo** → select the repo. Railway detects `Dockerfile` / `railway.json`.
+- Add environment variables in Railway → Variables:
+  ```env
+  AI_API_KEY=gsk_your_groq_key
+  AI_BASE_URL=https://api.groq.com/openai/v1
+  AI_ASR_MODE=api
+  AI_ASR_MODEL=whisper-large-v3-turbo
+  API_MAX_JOBS=2
+  ```
+- Generate a public domain: **Settings → Networking → Generate Domain**.
+- Health check: `GET https://<your-domain>/health`.
+
+Get a free Groq key at https://console.groq.com/keys.
+
+### 2. Use the API
+
+Start a job (returns a `job_id`):
+```bash
+curl -X POST "https://<your-domain>/process" \
+  -F "video=@input/raw.mp4" \
+  -F "no_captions=true" \
+  -F "no_hook=true" \
+  -F "no_llm=true" \
+  -F "multi_clip=true" \
+  -F "duration=45"
+```
+
+Poll status:
+``` bash
+curl "https://<your-domain>/status/<job_id>"
+```
+Returns `{"status":"running", ...}` then `{"status":"done", ...}` (or `error` with a log tail).
+
+Download:
+```bash
+curl -O "https://<your-domain>/download/<job_id>"
+```
+
+Open `https://<your-domain>/` in a browser for a simple upload form.
+
+### 3. Run locally with Docker
 
 ```bash
-# 1. prove the whole thing works, no footage needed (synthetic clips)
-shortsmith demo
-
-# 2. your own footage
-shortsmith init --raw path/to/footage --name my-short
-shortsmith run  --raw path/to/footage --name my-short \
-                --topic "why your edit feels slow" --lines-file lines.txt
-
-# 3. or drive each stage yourself
-shortsmith analyze  -p build/my-short
-shortsmith cut      -p build/my-short --target 40
-shortsmith script   -p build/my-short --hook "Your edit is slow for one reason."
-shortsmith voice    -p build/my-short --backend edge
-shortsmith captions -p build/my-short
-shortsmith render   -p build/my-short
-shortsmith qa       -p build/my-short
+docker build -t viral-short .
+docker run --env-file .env -p 8000:8000 viral-short
 ```
+Then open `http://localhost:8000`.
 
-`lines.txt` is one narration line per line; each line gets a proportional slice
-of the cut. Without it, `script` fills lines from the topic using a hook bank —
-replace them with `--lines-file` for real content.
+Notes:
+- Jobs are stored in `/tmp/shorts-jobs` and auto-deleted after 6 hours (`JOB_TTL_SECONDS`).
+- Only `API_MAX_JOBS` videos render at once; extra jobs stay queued.
+- Never commit `.env` — it is excluded by `.dockerignore`.
 
-### Original-audio mode (footage with speech)
+## Notes
 
-If your clips already contain a good voice, keep it and only caption it:
-
-```bash
-shortsmith run --raw clips --original --transcript --engine auto-editor
-```
-
-`--transcript` runs faster-whisper (if installed) to produce word-level
-captions; `--original` skips TTS and keeps the source mix.
-
-## Long video → highlight clips
-
-The `clip` command consumes
-[AI-Youtube-Shorts-Generator](https://github.com/Anil-matcha/AI-Youtube-Shorts-Generator)
-(MIT), which does transcript + LLM virality ranking + face-tracked 9:16 crops.
-
-```bash
-git clone https://github.com/Anil-matcha/AI-Youtube-Shorts-Generator.git
-export SHORTS_GEN_DIR=./AI-Youtube-Shorts-Generator     # or pass --repo
-shortsmith deps --install --names faster-whisper
-shortsmith clip --video long-talk.mp4 --num-clips 3
-```
-
-- Local mode needs an LLM key (`OPENAI_API_KEY` or `GEMINI_API_KEY`) in that
-  repo's `.env`.
-- shortsmith imports only the repo's `--output-json` (highlights + transcript)
-  and builds its own timeline from it — it does not use the repo's rendered
-  clips. That keeps captions, loudness and safe-zone handling under our control.
-- No repo? Hand-write a highlights file and import it:
-
-```json
-[{"start": 132.4, "end": 168.0, "title": "the mistake", "hook_sentence": "This is why your edit drags."}]
-```
-
-```bash
-shortsmith clip --video long-talk.mp4 --json highlights.json --num-clips 1
-```
-
-## How each stage decides things
-
-- **cut** — auto-editor proposes keep-ranges; we merge micro-gaps, pad by ~60 ms
-  so consonants survive, split shots longer than `max_shot` at nearby scene
-  changes, drop anything under `min_segment`, then trim to `max_duration`.
-  `cut-report.md` records the engine used per source and every kept range.
-- **script** — hooks are front-loaded ≤ 7 words and, in narrated mode, become
-  the **first spoken line** (not just cover text); narration lines are allocated
-  to shots by *estimated speech length*, not shot count, so the voice never
-  sprints through one beat and idles through the next.
-- **voice** — each line is synthesised, then time-fitted to its beat with a
-  small speed change (`atempo`) and trimmed/padded. The finished narration bed is
-  normalised to `voice_lufs` (-16) so the final mix is predictable.
-- **captions** — word timings become ASS karaoke (`\kf`) cues, max 3 words and
-  ~1.4 s each, sitting above the bottom 22% safe zone; an SRT is exported too.
-- **render** — per-segment vertical reframe (centre-weighted crop or blurred
-  background), stitch, burn captions, mix original-under-voice + optional ducked
-  music, then measure → fixed gain → limiter → residual trim until the file is
-  within 0.5 LU of `target_lufs` with true peak under `true_peak`.
-- **qa** — fails the build on wrong resolution, missing audio, out-of-range
-  duration, loudness/peak drift, black first frame, dead air at 0 s, missing or
-  low captions, or captions inside the UI zone.
-
-## Settings
-
-Any default can be overridden per project. Edit `plan.json`, or pass
-`-s key=value` on `init` / `run` / a stage command.
-
-```bash
-shortsmith run --raw clips -s focus_y=0.35 -s tts_voice=en-US-AriaNeural
-shortsmith render -p build/my-short -s caption_size=86 -s look=warm
-```
-
-Common keys (full list in `shortsmith/plan.py`):
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `max_duration` | `45` | target Short length in seconds |
-| `target_lufs` / `true_peak` | `-14` / `-1.5` | loudness target / ceiling |
-| `min_segment` | `0.6` | discard kept shots shorter than this |
-| `max_shot` | `8` | split shots longer than this |
-| `cut_engine` | `auto` | `auto` · `auto-editor` · `ffmpeg` |
-| `scenes_engine` | `auto` | `auto` · `pyscenedetect` · `ffmpeg` |
-| `fit` | `crop` | `crop` (centre) or `blur` (blurred background) |
-| `focus_x` / `focus_y` | `0.5` / `0.42` | crop focus (0–1) |
-| `look` | `punch` | `none` · `clean` · `punch` · `warm` |
-| `tts` | `auto` | `auto` · `edge` · `sapi` · `say` · `none` |
-| `voice_lufs` | `-16` | narration bed loudness before mixing |
-| `orig_under_voice_db` | `-15` | source audio level under narration |
-| `music` / `music_db` | `""` / `-20` | bed music file / level, auto-ducked |
-| `caption_size` | `78` | caption font size (1080-wide frame) |
-| `karaoke` | `true` | word-by-word highlight in ASS |
-| `cover` | `true` | render a 1080x1920 JPG cover |
-
-## The agent skill
-
-This repo also ships an OpenCode skill so an agent can drive the pipeline
-end-to-end. Install it into your global skills folder:
-
-```bash
-shortsmith install-skill
-```
-
-It lives at `.opencode/skills/shortsmith/` and contains `SKILL.md` plus
-`references/` (hooks, EDL/cuts, audio, clipping). Restart OpenCode to pick it up.
-
-## Troubleshooting
-
-- **`Fontconfig error: Cannot load default config file`** on Windows: this
-  ffmpeg build has no fontconfig. shortsmith passes an explicit `fontfile` for
-  `drawtext` and uses DirectWrite for libass, so you should not see it from our
-  commands. If a custom filter does, add `fontfile='C\:/Windows/Fonts/arialbd.ttf'`.
-- **"Timeline is empty" from auto-editor** — the audio is too quiet for its
-  default threshold. shortsmith falls back to ffmpeg silence detection
-  automatically; the cut report tells you which engine ran.
-- **Loudness lands far from target** — check that the narration actually
-  synthesised (`voice/line_*.wav`); a silent voice bed leaves only room tone.
-  `shortsmith status -p <project>` shows coverage.
-- **`faster-whisper` fails with `metadata_errors`** — newer PyAV releases dropped
-  a parameter faster-whisper still passes. shortsmith decodes audio through
-  ffmpeg and hands off a float32 array, so this is already avoided; if you call
-  faster-whisper directly, pin `av<19` or decode the same way.
-- **PowerShell writes a BOM** into JSON/hand-edited files with `Set-Content
-  -Encoding utf8`; shortsmith reads JSON as `utf-8-sig`, but other tools may not.
-- **Console output looks red** — auto-editor/ffmpeg write progress to stderr;
-  PowerShell shows it as `NativeCommandError`. Trust the exit code, not the color.
-
-## Credits & license
-
-shortsmith is MIT (see `LICENSE`). It calls FFmpeg, auto-editor, edge-tts,
-faster-whisper, PySceneDetect and AI-Youtube-Shorts-Generator — each under its
-own license. See `NOTICE.md` before redistributing anything.
-
-Not affiliated with YouTube or Google.
+- Hook is placed in the first ~2.5s (no intro bumper) for Shorts retention.
+- Captions stay above the bottom safe zone so the Shorts UI doesn't cover them.
+- First run downloads the local Whisper model (one-time).
+- If a free model is rate-limited/unavailable, swap `AI_LLM_MODEL` in `.env`.
+- Logo is optional; pass a transparent PNG for the cleanest look.

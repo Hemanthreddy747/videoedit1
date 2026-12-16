@@ -28,11 +28,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import textwrap
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -49,13 +46,6 @@ from moviepy.editor import (
     ImageClip,
     VideoFileClip,
 )
-
-# Never let a Windows console (cp1252) crash on Telugu/other Unicode text
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 # -----------------------------
 # Config (tweak to taste)
@@ -806,10 +796,10 @@ def ensure_client(config: dict):
 # -----------------------------
 # 1) Transcription (ASR)
 # -----------------------------
-def transcribe_video(client, config: dict, video_path: str, need_words: bool = True, workers: int = 0) -> dict:
+def transcribe_video(client, config: dict, video_path: str) -> dict:
     """
     Transcribe video audio.
-    - AI_ASR_MODE=local (default): uses faster-whisper locally (free, no key), parallelized across CPU cores.
+    - AI_ASR_MODE=local (default): uses faster-whisper locally (free, no key). 
     - AI_ASR_MODE=api: uses an OpenAI-compatible /audio/transcriptions endpoint.
     Returns a dict with 'text', 'segments', and optionally 'words'.
     """
@@ -817,169 +807,63 @@ def transcribe_video(client, config: dict, video_path: str, need_words: bool = T
     asr_model = config.get("asr_model", "small")
 
     if asr_mode == "local":
-        print(f"[1/5] Transcribing audio locally with faster-whisper ({asr_model}, parallel)...")
-        return _transcribe_local(video_path, asr_model, need_words=need_words, workers=workers)
+        print(f"[1/5] Transcribing audio locally with faster-whisper ({asr_model})...")
+        return _transcribe_local(video_path, asr_model)
 
     print(f"[1/5] Transcribing audio via API ({asr_model})...")
-    return _transcribe_api(client, config, video_path, need_words=need_words)
+    return _transcribe_api(client, config, video_path)
 
 
-def _decode_audio_pcm(video_path: str) -> np.ndarray:
-    """Decode audio to mono 16kHz float32 PCM with ffmpeg (one shared decode for all workers)."""
-    try:
-        import imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        ffmpeg_exe = "ffmpeg"
-    cmd = [
-        ffmpeg_exe, "-v", "error", "-i", video_path, "-vn",
-        "-ac", "1", "-ar", "16000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
-    ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode != 0 or not proc.stdout:
-        raise RuntimeError(f"ffmpeg audio decode failed: {proc.stderr.decode('utf-8', 'ignore')[:300]}")
-    return np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
-
-
-_WORKER_MODEL = None
-_WORKER_MODEL_KEY = None
-
-
-def _transcribe_chunk_worker(task: dict) -> dict:
-    """Transcribe one audio chunk in a worker process (model loaded once per worker)."""
-    global _WORKER_MODEL, _WORKER_MODEL_KEY
+def _transcribe_local(video_path: str, model_size: str) -> dict:
     from faster_whisper import WhisperModel
 
-    key = (task["model_size"], task["cpu_threads"])
-    if _WORKER_MODEL is None or _WORKER_MODEL_KEY != key:
-        _WORKER_MODEL = WhisperModel(
-            task["model_size"], device="cpu", compute_type="int8", cpu_threads=task["cpu_threads"]
+    # cpu + int8 is the most universal; uses GPU automatically if available when compute_type is adjusted
+    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    asr_language = os.getenv("AI_ASR_LANGUAGE", "").strip() or None
+
+    def run_transcribe(vad_filter: bool):
+        kwargs = dict(
+            word_timestamps=True,
+            vad_filter=vad_filter,
+            beam_size=1,
+            condition_on_previous_text=False,
         )
-        _WORKER_MODEL_KEY = key
+        if asr_language:
+            kwargs["language"] = asr_language
+        segments_iter, info = model.transcribe(video_path, **kwargs)
+        segments = []
+        words = []
+        full_text_parts = []
+        for seg in segments_iter:
+            seg_text = (seg.text or "").strip()
+            if not seg_text:
+                continue
+            segments.append({"start": float(seg.start), "end": float(seg.end), "text": seg_text})
+            full_text_parts.append(seg_text)
+            if seg.words:
+                for w in seg.words:
+                    wt = (w.word or "").strip()
+                    if wt:
+                        words.append({"word": wt, "start": float(w.start), "end": float(w.end)})
+        return {"text": " ".join(full_text_parts).strip(), "segments": segments, "words": words}
 
-    kwargs = dict(
-        language=task.get("language") or None,
-        beam_size=1,
-        vad_filter=task.get("vad_filter", True),
-        condition_on_previous_text=False,
-        word_timestamps=bool(task.get("need_words")),
-    )
-    segments_iter, _ = _WORKER_MODEL.transcribe(task["audio"], **kwargs)
+    # Try with VAD first (cleaner), then without VAD (more permissive)
+    data = run_transcribe(vad_filter=True)
+    if not data["segments"] and not data["text"]:
+        print("      No speech detected with VAD; retrying without VAD...")
+        data = run_transcribe(vad_filter=False)
 
-    segments, words = [], []
-    for seg in segments_iter:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        segments.append({"start": float(seg.start), "end": float(seg.end), "text": text})
-        if task.get("need_words") and seg.words:
-            for w in seg.words:
-                wt = (w.word or "").strip()
-                if wt:
-                    words.append({"word": wt, "start": float(w.start), "end": float(w.end)})
-
-    offset = task["offset"]
-    for s in segments:
-        s["start"] += offset
-        s["end"] += offset
-    for w in words:
-        w["start"] += offset
-        w["end"] += offset
-    return {"index": task["index"], "cutoff": task["cutoff"], "segments": segments, "words": words}
-
-
-def _transcribe_local(video_path: str, model_size: str, need_words: bool = True, workers: int = 0) -> dict:
-    """Parallel transcription: decode audio once, split into overlapping chunks, transcribe in parallel."""
-    audio = _decode_audio_pcm(video_path)
-    total = len(audio) / 16000.0
-    if total < 1.0:
-        raise RuntimeError("No audible audio decoded from input video.")
-
-    cpu_count = os.cpu_count() or 1
-    if workers <= 0:
-        # Big models use ~1.5GB RAM each, so cap workers to protect a 16GB machine
-        if model_size in ("medium", "large", "large-v1", "large-v2", "large-v3"):
-            workers = max(2, min(4, cpu_count // 3))
-        else:
-            workers = max(2, min(7, cpu_count // 2))
-    workers = max(1, min(workers, max(1, int(total // 60))))
-    cpu_threads = max(1, cpu_count // workers)
-
-    chunk_len = max(60.0, min(180.0, total / workers))
-    overlap = 5.0
-    stride = max(30.0, chunk_len - overlap)
-    language = (os.getenv("AI_ASR_LANGUAGE", "").strip() or None)
-    use_vad = os.getenv("AI_ASR_VAD", "1").strip().lower() not in ("0", "false", "no")
-    if not need_words:
-        print("      Word timestamps skipped (captions disabled) - faster.")
-    if not use_vad:
-        print("      VAD disabled (AI_ASR_VAD=0) - faster, less accurate on silence.")
-
-    tasks = []
-    idx = 0
-    start = 0.0
-    while start < total:
-        end = min(total, start + chunk_len)
-        cutoff = min(total, start + stride)
-        tasks.append({
-            "index": idx,
-            "offset": start,
-            "cutoff": cutoff,
-            "audio": audio[int(start * 16000):int(end * 16000)],
-            "model_size": model_size,
-            "cpu_threads": cpu_threads,
-            "language": language,
-            "need_words": need_words,
-            "vad_filter": use_vad,
-        })
-        if end >= total:
-            break
-        start += stride
-        idx += 1
-
-    print(f"      Using {workers} parallel worker(s), {cpu_threads} threads each, {len(tasks)} chunks.")
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(_transcribe_chunk_worker, tasks))
-
-    results.sort(key=lambda r: r["index"])
-    segments, words = [], []
-    keep_from = 0.0
-    for r in results:
-        # Each chunk overlaps the previous one; only keep its unique time region
-        end_limit = r["cutoff"]
-        for s in r["segments"]:
-            if keep_from <= s["start"] < end_limit:
-                segments.append(s)
-        for w in r["words"]:
-            if keep_from <= w["start"] < end_limit:
-                words.append(w)
-        keep_from = end_limit
-
-    # Fallback: if VAD found nothing, retry single-process without VAD
-    if not segments:
-        print("      No speech with VAD; retrying without VAD...")
-        retry = _transcribe_chunk_worker({
-            "index": 0, "offset": 0.0, "cutoff": total, "audio": audio,
-            "model_size": model_size, "cpu_threads": cpu_count,
-            "language": language, "need_words": need_words, "vad_filter": False,
-        })
-        segments, words = retry["segments"], retry["words"]
-
-    if not segments:
+    if not data["segments"] and not data["text"]:
         raise RuntimeError(
             "Transcription returned no text. Is the video audible?\n"
-            "Tips: set AI_ASR_MODEL=small, or AI_ASR_LANGUAGE=te in .env, "
+            "Tips: set AI_ASR_MODEL=medium (better for Telugu), or set AI_ASR_LANGUAGE=te in .env, "
             "or use AI_ASR_MODE=api with a Whisper-compatible API."
         )
-
-    segments.sort(key=lambda s: s["start"])
-    words.sort(key=lambda w: w["start"])
-    text = " ".join(s["text"] for s in segments).strip()
-    print(f"      Transcribed {len(segments)} segments, {len(words)} words.")
-    return {"text": text, "segments": segments, "words": words}
+    print(f"      Transcribed {len(data['segments'])} segments, {len(data.get('words', []))} words.")
+    return data
 
 
-def _transcribe_api(client, config: dict, video_path: str, need_words: bool = True) -> dict:
+def _transcribe_api(client, config: dict, video_path: str) -> dict:
     audio_path = extract_audio(video_path)
 
     def _normalize(result) -> dict:
@@ -991,20 +875,17 @@ def _transcribe_api(client, config: dict, video_path: str, need_words: bool = Tr
 
     data = None
     # Try with verbose_json + word timestamps (works on Whisper-compatible endpoints)
-    if need_words:
-        try:
-            with open(audio_path, "rb") as f:
-                result = client.audio.transcriptions.create(
-                    model=config["asr_model"],
-                    file=(os.path.basename(audio_path), f),
-                    response_format="verbose_json",
-                    timestamp_granularities=["word", "segment"],
-                )
-            data = _normalize(result)
-        except Exception as e:
-            print(f"      (word-timestamp request failed: {e}; retrying basic mode)")
-    else:
-        print("      Word timestamps skipped (captions disabled) - faster.")
+    try:
+        with open(audio_path, "rb") as f:
+            result = client.audio.transcriptions.create(
+                model=config["asr_model"],
+                file=(os.path.basename(audio_path), f),
+                response_format="verbose_json",
+                timestamp_granularities=["word", "segment"],
+            )
+        data = _normalize(result)
+    except Exception as e:
+        print(f"      (word-timestamp request failed: {e}; retrying basic mode)")
 
     # Fallback: basic verbose_json without timestamp_granularities
     if data is None:
@@ -1663,7 +1544,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-hook", action="store_true", help="Disable hook text overlay")
     p.add_argument("--no-captions", action="store_true", help="Disable burned-in captions/subtitles")
     p.add_argument("--no-enhance", action="store_true", help="Disable auto color/temperature enhancement")
-    p.add_argument("--workers", type=int, default=0, help="Parallel transcription workers (0 = auto: 4 for medium/large, up to 7 for small/tiny)")
     p.add_argument("--end-image", default=None, help="End image to append (default: input/endimg.png if present)")
     return p.parse_args()
 
@@ -1711,12 +1591,8 @@ def main():
     probe.close()
     print(f"Input: {input_path} ({video_duration:.1f}s)")
 
-    # 1) Transcribe (skip word timestamps when captions are off - much faster)
-    transcript = transcribe_video(
-        client, config, input_path,
-        need_words=not args.no_captions,
-        workers=args.workers,
-    )
+    # 1) Transcribe
+    transcript = transcribe_video(client, config, input_path)
     # Fix missing segment end timestamps (some ASR models don't return them)
     for seg in transcript.get("segments", []):
         if float(seg.get("end", 0)) <= float(seg.get("start", 0)):

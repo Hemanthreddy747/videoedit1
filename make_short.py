@@ -51,10 +51,19 @@ from moviepy.editor import (
 # Config (tweak to taste)
 # -----------------------------
 OUTPUT_W = 1080
-OUTPUT_H = 1920  # 9:16 Shorts
+OUTPUT_H = 1920  # 9:16 Shorts canvas
 TARGET_DURATION = 45  # seconds, target viral short length
 MAX_DURATION = 58     # keep under 60s for Shorts
 MIN_DURATION = 20
+
+# Layout: 9:16 canvas (YouTube Short). Full-width video in the middle,
+# with a top gap for the title and a bottom gap for captions.
+VIDEO_BOX_W = OUTPUT_W
+VIDEO_BOX_H = 1600
+VIDEO_BOX_X = 0
+VIDEO_BOX_Y = 150  # top gap for title
+CAPTION_AREA_TOP = VIDEO_BOX_Y + VIDEO_BOX_H  # bottom gap starts here (170px)
+TITLE_Y = 24
 
 FONT_CANDIDATES = [
     "C:/Windows/Fonts/impact.ttf",
@@ -80,8 +89,8 @@ UNICODE_FONT_CANDIDATES = [
 
 CAPTION_FONT_SIZE = 52
 HOOK_FONT_SIZE = 72
-CAPTION_Y = int(OUTPUT_H * 0.78)  # keep above bottom UI safe zone
-HOOK_Y = int(OUTPUT_H * 0.18)
+CAPTION_Y = int(OUTPUT_H * 0.78)  # legacy (overridden by layout in build_short)
+HOOK_Y = int(OUTPUT_H * 0.18)     # legacy (overridden by layout in build_short)
 WORDS_PER_CAPTION = 6
 ZOOM_START = 1.0
 ZOOM_END = 1.06  # subtle slow punch-in; keeps motion without being nauseating
@@ -1116,10 +1125,16 @@ def detect_face_center(frame: np.ndarray) -> tuple[float, float]:
     return cx, cy
 
 
-def make_vertical_crop(frame: np.ndarray, face_center: tuple[float, float], zoom: float = 1.0) -> np.ndarray:
-    """Crop/resize a frame to 9:16 OUTPUT_W x OUTPUT_H with optional zoom and face bias."""
+def make_vertical_crop(
+    frame: np.ndarray,
+    face_center: tuple[float, float],
+    zoom: float = 1.0,
+    out_w: int = OUTPUT_W,
+    out_h: int = OUTPUT_H,
+) -> np.ndarray:
+    """Crop/resize a frame to a 9:16 (or target aspect) box with optional zoom and face bias."""
     h, w = frame.shape[:2]
-    target_aspect = OUTPUT_W / OUTPUT_H
+    target_aspect = out_w / out_h
     # Base crop size (before zoom)
     crop_h = h
     crop_w = int(crop_h * target_aspect)
@@ -1128,8 +1143,8 @@ def make_vertical_crop(frame: np.ndarray, face_center: tuple[float, float], zoom
         crop_h = int(crop_w / target_aspect)
 
     # Apply zoom (zoom > 1 means tighter crop)
-    crop_w = int(crop_w / zoom)
-    crop_h = int(crop_h / zoom)
+    crop_w = max(2, int(crop_w / zoom))
+    crop_h = max(2, int(crop_h / zoom))
 
     cx, cy = face_center
     # Bias x toward face center, keep y slightly above center for headroom
@@ -1142,7 +1157,7 @@ def make_vertical_crop(frame: np.ndarray, face_center: tuple[float, float], zoom
 
     cropped = frame[y1:y2, x1:x2]
     # Resize to output
-    img = Image.fromarray(cropped).resize((OUTPUT_W, OUTPUT_H), Image.LANCZOS)
+    img = Image.fromarray(cropped).resize((out_w, out_h), Image.LANCZOS)
     return np.array(img)
 
 
@@ -1373,6 +1388,7 @@ def build_short(
         video = src
         if enhance_settings:
             video = src.fl_image(lambda f: apply_color_enhancement(f, enhance_settings))
+        layers = [video]
     else:
         print("[3/5] Building 9:16 video with auto-zoom..." if zoom_enabled else "[3/5] Building 9:16 video (no zoom)...")
         out_w, out_h = OUTPUT_W, OUTPUT_H
@@ -1395,36 +1411,59 @@ def build_short(
                 zoom = ZOOM_START + (ZOOM_END - ZOOM_START) * progress + pulse
             else:
                 zoom = 1.0
-            return make_vertical_crop(frame, face_center, zoom=zoom)
+            return make_vertical_crop(frame, face_center, zoom=zoom, out_w=VIDEO_BOX_W, out_h=VIDEO_BOX_H)
 
-        from moviepy.video.VideoClip import VideoClip
+        from moviepy.video.VideoClip import VideoClip, ColorClip
 
         video = VideoClip(make_frame=make_frame, duration=duration)
         video = video.set_audio(base.audio)
         video = video.set_fps(base.fps or 30)
+        # Place the 9:16 video in the middle of the 9:16 canvas, leaving top/bottom gaps.
+        video = video.set_position((VIDEO_BOX_X, VIDEO_BOX_Y))
 
-    layers = [video]
+        bg = ColorClip(size=(out_w, out_h), color=(0, 0, 0)).set_duration(duration)
+        layers = [bg, video]
 
-    # Hook overlay (optional)
+    # Title / hook in top gap, captions in bottom gap
     print("[4/5] Adding captions/logo...")
-    if show_hook and plan.hook:
-        hook_font = load_font(max(36, int(out_h * 0.045)), plan.hook)
-        hook_img = render_hook_image(plan.hook, out_w, hook_font)
-        hook_y = int(out_h * 0.12)
-        hook_clip = (
-            ImageClip(np.array(hook_img))
-            .set_duration(min(2.5, duration))
-            .set_position(("center", hook_y))
-            .crossfadein(0.1)
-            .crossfadeout(0.3)
-        )
-        layers.append(hook_clip)
+    title_text = (plan.title or plan.hook or "").strip()
+    if show_hook and title_text:
+        if keep_dimensions:
+            hook_font = load_font(max(36, int(out_h * 0.045)), title_text)
+            hook_img = render_hook_image(title_text, out_w, hook_font)
+            hook_y = int(out_h * 0.12)
+            hook_clip = (
+                ImageClip(np.array(hook_img))
+                .set_duration(min(2.5, duration))
+                .set_position(("center", hook_y))
+                .crossfadein(0.1)
+                .crossfadeout(0.3)
+            )
+            layers.append(hook_clip)
+        else:
+            title_font = load_font(max(36, int(OUTPUT_H * 0.03)), title_text)
+            title_img = render_hook_image(title_text, OUTPUT_W - 80, title_font)
+            title_h = title_img.size[1]
+            top_gap = VIDEO_BOX_Y
+            title_y = max(6, (top_gap - title_h) // 2)
+            title_clip = (
+                ImageClip(np.array(title_img))
+                .set_duration(duration)
+                .set_position(("center", title_y))
+            )
+            layers.append(title_clip)
 
-    # Caption overlays (word-group chunks) - professional readable style
+    # Caption overlays (word-group chunks) - in bottom gap for shorts layout
     if show_captions:
         caption_sample = " ".join(w.text for w in words[:50])
-        caption_font = load_font(max(22, int(out_h * 0.028)), caption_sample)
-        caption_y = int(out_h * 0.82)
+        if keep_dimensions:
+            caption_font = load_font(max(22, int(out_h * 0.028)), caption_sample)
+            caption_y = int(out_h * 0.82)
+            caption_width = out_w - 120
+        else:
+            caption_font = load_font(max(26, int(OUTPUT_H * 0.028)), caption_sample)
+            bottom_gap_h = OUTPUT_H - CAPTION_AREA_TOP
+            caption_width = OUTPUT_W - 120
         groups = group_words(words, per=WORDS_PER_CAPTION)
         for grp in groups:
             text = " ".join(w.text for w in grp).strip()
@@ -1434,12 +1473,19 @@ def build_short(
             end = min(duration, grp[-1].end + 0.15)
             if end - start < 0.15:
                 end = min(duration, start + 0.4)
-            cap_img = render_caption_image(text, out_w - 120, caption_font)
+            cap_img = render_caption_image(text, caption_width, caption_font)
+            if keep_dimensions:
+                cap_y = caption_y
+            else:
+                # Center caption block within the bottom gap
+                cap_h = cap_img.size[1]
+                cap_y = CAPTION_AREA_TOP + max(4, (bottom_gap_h - cap_h) // 2)
+                cap_y = min(cap_y, OUTPUT_H - cap_h - 4)
             cap_clip = (
                 ImageClip(np.array(cap_img))
                 .set_start(start)
                 .set_duration(end - start)
-                .set_position(("center", caption_y))
+                .set_position(("center", cap_y))
             )
             layers.append(cap_clip)
     else:
@@ -1450,17 +1496,22 @@ def build_short(
         try:
             logo = Image.open(logo_path).convert("RGBA")
             # Scale logo relative to output width
-            logo_w = max(100, int(out_w * 0.12))
+            ref_w = VIDEO_BOX_W if not keep_dimensions else out_w
+            logo_w = max(90, int(ref_w * 0.12))
             ratio = logo_w / logo.size[0]
             logo = logo.resize((logo_w, int(logo.size[1] * ratio)), Image.LANCZOS)
             # Slight transparency
             alpha = logo.split()[-1].point(lambda a: int(a * 0.85))
             logo.putalpha(alpha)
             logo_np = np.array(logo)
+            if keep_dimensions:
+                logo_pos = (out_w - logo_w - 40, 40)
+            else:
+                logo_pos = (VIDEO_BOX_X + VIDEO_BOX_W - logo_w - 20, VIDEO_BOX_Y + 20)
             logo_clip = (
                 ImageClip(logo_np)
                 .set_duration(duration)
-                .set_position((out_w - logo_w - 40, 40))
+                .set_position(logo_pos)
             )
             layers.append(logo_clip)
             print("      Logo added.")
@@ -1471,7 +1522,8 @@ def build_short(
             print(f"      Warning: logo not found at {logo_path}, skipping.")
 
     final = CompositeVideoClip(layers, size=(out_w, out_h)).set_duration(duration)
-    final = final.set_audio(video.audio)
+    # keep audio from base/video source
+    final = final.set_audio(base.audio)
 
     # Optional end image (appended)
     end_clip = None

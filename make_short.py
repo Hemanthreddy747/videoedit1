@@ -140,27 +140,55 @@ def clamp(v: float, lo: float, hi: float) -> float:
 
 
 def _snap_to_segments(start: float, end: float, segments: list[dict], video_duration: float) -> tuple[float, float]:
-    """Snap clip boundaries to nearby transcript segment boundaries for cleaner cuts."""
+    """Snap clip boundaries to transcript segment boundaries without cutting mid-dialogue."""
     if not segments:
         return start, end
-    # snap start to nearest segment start within 1.5s
+
+    # Snap start: prefer the start of the segment that contains/near the start point.
     best_s = start
     best_s_dist = 1.5
     for seg in segments:
         ss = float(seg.get("start", 0))
-        d = abs(ss - start)
-        if d < best_s_dist:
-            best_s_dist = d
-            best_s = ss
-    # snap end to nearest segment end within 1.5s
+        se = float(seg.get("end", ss))
+        # If start falls inside this segment, prefer that segment's start (don't cut in)
+        if ss - 0.2 <= start <= se + 0.2:
+            d = abs(ss - start)
+            if d <= best_s_dist:
+                best_s = ss
+                best_s_dist = d
+        else:
+            d = abs(ss - start)
+            if d < best_s_dist:
+                best_s = ss
+                best_s_dist = d
+
+    # Snap end: never cut mid-segment; prefer extending to the segment end covering the end point.
     best_e = end
-    best_e_dist = 1.5
+    containing_end = None
     for seg in segments:
-        se = float(seg.get("end", 0))
-        d = abs(se - end)
-        if d < best_e_dist:
-            best_e_dist = d
-            best_e = se
+        ss = float(seg.get("start", 0))
+        se = float(seg.get("end", ss))
+        if ss - 0.2 <= end <= se + 0.2:
+            # End is inside a spoken segment -> extend to that segment's end
+            if containing_end is None or se > containing_end:
+                containing_end = se
+    if containing_end is not None:
+        # small tail padding so last word isn't chopped
+        best_e = containing_end + 0.25
+    else:
+        # Pick nearest segment end, preferring one slightly after end over one before
+        candidates = []
+        for seg in segments:
+            se = float(seg.get("end", 0))
+            d = se - end  # positive means after
+            if -1.0 <= d <= 2.0:
+                candidates.append((abs(d) + (0 if d >= 0 else 0.4), se))
+        if candidates:
+            candidates.sort()
+            best_e = candidates[0][1] + 0.25
+        else:
+            best_e = end
+
     s = clamp(best_s, 0, video_duration)
     e = clamp(best_e, 0, video_duration)
     if e - s < 0.8:
@@ -262,7 +290,7 @@ def verify_and_fix_clips(clips: list[tuple[float, float]], transcript: dict, vid
                 elif idx == 0 and preserve_first_as_hook:
                     speech_ok.append((s, e))  # keep hook position even if detection missed
 
-        # enforce total duration (avoid micro clips)
+        # enforce total duration (avoid micro clips) but don't cut mid-dialogue
         final = []
         total = 0.0
         for idx, (s, e) in enumerate(speech_ok):
@@ -273,11 +301,23 @@ def verify_and_fix_clips(clips: list[tuple[float, float]], transcript: dict, vid
                 if remain < 4.0 and not (idx == 0 and preserve_first_as_hook):
                     continue
                 cut = s + remain
-                best_cut = cut
+                # Prefer a segment end that completes dialogue:
+                # 1) last segment end within the allowed window (keeps clip near target)
+                # 2) otherwise the next segment end just after cut (finishes the sentence)
+                best_cut = None
                 for seg in segments:
-                    se = float(seg.get("end", 0))
-                    if s + 1.0 <= se <= s + remain + 0.3:
-                        best_cut = se
+                    se = float(seg.get("end", 0)) + 0.25
+                    if s + 1.0 <= se <= cut + 0.3:
+                        if best_cut is None or se > best_cut:
+                            best_cut = se
+                if best_cut is None:
+                    for seg in segments:
+                        se = float(seg.get("end", 0)) + 0.25
+                        if cut < se <= cut + 2.5:
+                            best_cut = se
+                            break
+                if best_cut is None:
+                    best_cut = cut
                 e = min(e, best_cut)
             if e - s >= 3.0 or (idx == 0 and preserve_first_as_hook and e - s >= 1.5):
                 final.append((round(s, 3), round(e, 3)))
@@ -1705,6 +1745,18 @@ def main():
             print(f"      Hook: {plan.hook}")
         else:
             plan = pick_viral_segment(client, config, transcript, video_duration)
+        # Verify/snap to dialogue boundaries so we don't cut mid-sentence
+        print("      Verifying clip cut/alignment (4 passes)...")
+        fixed = verify_and_fix_clips(
+            [(plan.start, plan.end)],
+            transcript,
+            video_duration,
+            target_duration=TARGET_DURATION,
+            preserve_first_as_hook=False,
+        )
+        if fixed:
+            plan = SegmentPlan(start=fixed[0][0], end=fixed[-1][1], hook=plan.hook, title=plan.title, reason=plan.reason)
+        print(f"      Final segment: {plan.start:.2f}s -> {plan.end:.2f}s")
         # 3) Collect words for captions within segment
         words = collect_words(transcript, plan.start, plan.end)
         if not words:

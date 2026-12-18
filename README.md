@@ -6,7 +6,6 @@ Turns a raw MP4 into a 9:16 YouTube Short with:
 - **AI viral segment selection + hook** via any **OpenAI-compatible LLM API** (default: OpenCode Zen endpoint; configurable to OpenRouter/DeepSeek/Groq/etc.)
 - **Burned-in captions** (word-timed, bold, mobile-readable)
 - **Hook overlay** in the first seconds (attention grab)
-- **Auto zoom** (slow punch-in + gentle pulse for motion)
 - **Logo overlay** (optional)
 - Exports a ready-to-upload MP4 (1080x1920, H.264/AAC)
 
@@ -24,7 +23,7 @@ Turns a raw MP4 into a 9:16 YouTube Short with:
    # edit .env and set AI_API_KEY=oc_sk_...
    ```
 
-> Note: OpenCode docs state free-tier chat models are available from within OpenCode; external scripts may get HTTP 403 for free models. If that happens, switch `AI_BASE_URL`/`AI_LLM_MODEL` to a paid OpenCode model or to OpenRouter/DeepSeek/Groq in `.env`.
+> Note: OpenCode docs state free-tier chat models are available from within OpenCode; external scripts may get HTTP 403 for free models. If a model hits its free usage limit (HTTP 429), the script automatically switches to the next model in the built-in fallback list. You can override that list with `AI_LLM_MODELS` in `.env`.
 
 ## Usage
 
@@ -46,9 +45,8 @@ Options:
 1. Transcribes the video locally with `faster-whisper` (word-level timestamps, free/offline after model download).
 2. Sends the timestamped transcript to the configured LLM (OpenAI-compatible), which picks the most viral contiguous segment and writes a short hook line.
 3. Crops the selected segment to vertical 9:16 (face-aware center crop using OpenCV).
-4. Applies an auto-zoom (slow punch-in + pulse) for motion.
-5. Burns in word-timed captions and a hook banner, overlays your logo.
-6. Exports a 1080x1920 MP4 ready for YouTube Shorts.
+4. Burns in word-timed captions and a hook banner, overlays your logo.
+5. Exports a 1080x1920 MP4 ready for YouTube Shorts.
 
 ## Use any API (universal)
 

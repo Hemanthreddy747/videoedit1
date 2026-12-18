@@ -7,7 +7,6 @@ Turn a raw MP4 into a viral-style YouTube Short (9:16) with:
   - AI-picked viral segment + hook (free open-source LLM API)
   - burned-in captions
   - hook text overlay
-  - auto zoom / punch-in motion
   - logo overlay
 
 Default (universal/free):
@@ -91,9 +90,7 @@ CAPTION_FONT_SIZE = 52
 HOOK_FONT_SIZE = 72
 CAPTION_Y = int(OUTPUT_H * 0.78)  # legacy (overridden by layout in build_short)
 HOOK_Y = int(OUTPUT_H * 0.18)     # legacy (overridden by layout in build_short)
-WORDS_PER_CAPTION = 6
-ZOOM_START = 1.0
-ZOOM_END = 1.06  # subtle slow punch-in; keeps motion without being nauseating
+WORDS_PER_CAPTION = 4
 
 
 @dataclass
@@ -137,6 +134,44 @@ def load_font(size: int, text: str = "") -> ImageFont.FreeTypeFont | ImageFont.I
 
 def clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def is_rate_limit_error(err: Exception) -> bool:
+    """True when the API error means the model's free usage/quota limit was hit."""
+    if getattr(err, "status_code", None) == 429:
+        return True
+    text = str(err).lower()
+    return any(token in text for token in ("429", "rate limit", "usage limit", "free usage limit"))
+
+
+def looks_repetitive(text: str) -> bool:
+    """Detect nonsense like 'స్లులులులు...' from weak ASR/hallucinations."""
+    compact = "".join((text or "").split())
+    if len(compact) < 8:
+        return False
+    if len(set(compact)) <= 3:
+        return True
+    for n in (1, 2, 3):
+        tail_len = n * 4
+        if len(compact) >= tail_len and compact[-tail_len:] == compact[-n:] * 4:
+            return True
+    return False
+
+
+def default_hook(language: str = "") -> str:
+    """Default on-screen hook. Always English for universal/non-language-specific output."""
+    return "WATCH THIS"
+
+
+def clean_hook(text: str, language: str = "") -> str:
+    """Return a safe on-screen hook in clean English; reject repetitive/nonsense ASR output."""
+    candidate = " ".join((text or "").split()).strip()
+    if not candidate or looks_repetitive(candidate):
+        return default_hook(language)
+    if any(looks_repetitive(word) for word in candidate.split()):
+        return default_hook(language)
+    # Keep hook short and readable
+    return candidate[:60]
 
 
 def _snap_to_segments(start: float, end: float, segments: list[dict], video_duration: float) -> tuple[float, float]:
@@ -408,8 +443,7 @@ def pick_viral_segment_heuristic(transcript: dict, video_duration: float, target
                 hook_words = (s.get("text") or "").strip().split()[:6]
                 if hook_words:
                     break
-    hook = " ".join(hook_words).strip().upper() if hook_words else "WATCH THIS"
-    hook = hook[:50] if hook else "WATCH THIS"
+    hook = clean_hook(" ".join(hook_words).strip(), os.getenv("AI_ASR_LANGUAGE", ""))
 
     return SegmentPlan(
         start=start,
@@ -449,7 +483,10 @@ def pick_best_clips_llm_multi(client, config: dict, transcript: dict, video_dura
                 results.append({"model": model_name, "clips": clips, "plan": plan, "total": total})
                 print(f"      ✓ {model_name}: {len(clips)} clips, {total:.1f}s")
             except Exception as e:
-                print(f"      ✗ {m}: {e}")
+                if is_rate_limit_error(e):
+                    print(f"      ⊘ {m}: limit reached, switching to another model")
+                else:
+                    print(f"      ✗ {m}: {e}")
 
     if not results:
         raise RuntimeError("All LLM models failed")
@@ -503,6 +540,7 @@ Rules:
 - After the hook clip, place the remaining clips in chronological order so the story flows naturally and makes sense.
 - Remove filler, greetings, repetition, dead air, and off-topic parts.
 - Each clip boundary must be at a natural sentence/dialogue boundary.
+- IMPORTANT: Write the hook, title, description, and all on-screen text in natural, clear English only, even if the audio/transcript is in another language.
 - Return ONLY valid JSON.
 
 Video duration: {video_duration:.2f}s
@@ -510,9 +548,9 @@ Video duration: {video_duration:.2f}s
 Return JSON:
 {{
   "clips": [{{"start": <sec>, "end": <sec>, "reason": "<why this clip is meaningful / why it's the hook>"}}],
-  "hook": "<short hook text, max 8 words>",
-  "title": "<viral title>",
-  "description": "<2-3 line YouTube description with hashtags>"
+  "hook": "<short punchy hook text in English, max 8 words>",
+  "title": "<viral English title>",
+  "description": "<2-3 line English YouTube description with hashtags>"
 }}
 
 TRANSCRIPT:
@@ -737,7 +775,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
 
     # Hook from selected hook clip
     first_text = (hook_item.get("text") or "").strip()
-    hook = " ".join(first_text.split()[:7]).upper()[:60] if first_text else "WATCH THIS"
+    hook = clean_hook(" ".join(first_text.split()[:7]), os.getenv("AI_ASR_LANGUAGE", ""))
     merged = []
     pad = 0.2
     for item in chosen:
@@ -780,7 +818,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
         if item.get("text"):
             first_text = item["text"].strip()
             break
-    hook = " ".join(first_text.split()[:7]).upper()[:60] if first_text else "WATCH THIS"
+    hook = clean_hook(" ".join(first_text.split()[:7]), os.getenv("AI_ASR_LANGUAGE", ""))
 
     plan = SegmentPlan(
         start=final[0][0],
@@ -807,9 +845,22 @@ def get_ai_config() -> dict:
     if llm_models_raw:
         llm_models = [m.strip() for m in llm_models_raw.split(",") if m.strip()]
     else:
-        # Default: try multiple free OpenCode models for better consensus
+        # Default: if one free model hits its usage limit, try the next one.
         llm_models = [llm_model]
-        for m in ["big-pickle", "iceman-free", "deepseek-v4.1-flash-free", "nemotron-3.5-lightning-free"]:
+        fallback_models = [
+            "deepseek-v4.1-flash-free",
+            "flint-v1.1-free",
+            "hy4-flash-free",
+            "iceman-free",
+            "jev-1.13-free",
+            "mimo-v2.6-flash-free",
+            "muse-ember-1.1-free",
+            "nemotron-3.5-lightning-free",
+            "nemotron-3.5-super-vl-free",
+            "subq-savant-1.4-free",
+            "tidepool-alpha-free",
+        ]
+        for m in fallback_models:
             if m not in llm_models:
                 llm_models.append(m)
     asr_mode = os.getenv("AI_ASR_MODE", "local").strip().lower()  # "local" or "api"
@@ -869,16 +920,37 @@ def _transcribe_local(video_path: str, model_size: str) -> dict:
     # cpu + int8 is the most universal; uses GPU automatically if available when compute_type is adjusted
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
     asr_language = os.getenv("AI_ASR_LANGUAGE", "").strip() or None
+    output_language = (os.getenv("AI_OUTPUT_LANGUAGE", "en") or "en").strip().lower()
+    # Default: produce English text/captions from any-language audio.
+    asr_task = (os.getenv("AI_ASR_TASK", "") or "").strip().lower()
+    if not asr_task:
+        asr_task = "translate" if output_language.startswith("en") else "transcribe"
+    if asr_task not in {"transcribe", "translate"}:
+        asr_task = "translate"
+    if asr_language and asr_language.lower() in {"te", "telugu"} and model_size.lower() in {"tiny", "base"}:
+        print("      Warning: tiny/base models are often inaccurate for Telugu. Use AI_ASR_MODEL=small or medium for better results.")
 
     def run_transcribe(vad_filter: bool):
         kwargs = dict(
             word_timestamps=True,
             vad_filter=vad_filter,
-            beam_size=1,
-            condition_on_previous_text=False,
+            beam_size=5 if model_size.lower() not in {"tiny"} else 2,
+            best_of=1,
+            condition_on_previous_text=True,
+            temperature=0.0,
+            task=asr_task,
         )
         if asr_language:
             kwargs["language"] = asr_language
+            # Prompt helps Whisper lock onto the expected source language.
+            # Only force native-script prompt when we are transcribing (not translating to English).
+            if asr_task == "transcribe":
+                if asr_language.lower() in {"te", "telugu"}:
+                    kwargs["initial_prompt"] = "ఇది తెలుగు మాట్లాడే వీడియో. స్పష్టమైన తెలుగు మాటలు మాత్రమే."
+                elif asr_language.lower() in {"hi", "hindi"}:
+                    kwargs["initial_prompt"] = "यह हिंदी बोलने वाला वीडियो है।"
+                elif asr_language.lower() in {"ta", "tamil"}:
+                    kwargs["initial_prompt"] = "இது தமிழ் பேசும் வீடியோ."
         segments_iter, info = model.transcribe(video_path, **kwargs)
         segments = []
         words = []
@@ -1003,8 +1075,13 @@ def extract_audio(video_path: str) -> str:
 def pick_viral_segment(client, config: dict, transcript: dict, video_duration: float) -> SegmentPlan:
     """
     Ask the LLM to choose the most viral-worthy contiguous segment and produce a hook.
+    Tries configured fallback models before giving up.
     """
-    print(f"[2/5] Picking viral segment and hook with {config['llm_model']}...")
+    models = config.get("llm_models") or [config.get("llm_model")]
+    # de-dupe while preserving order
+    seen = set()
+    models = [m for m in models if not (m in seen or seen.add(m))]
+    print(f"[2/5] Picking viral segment and hook with LLM ({models[0]})...")
     segments = transcript.get("segments", [])
     # Build a compact transcript with timestamps for the LLM
     lines = []
@@ -1019,6 +1096,10 @@ def pick_viral_segment(client, config: dict, transcript: dict, video_duration: f
         transcript_text = transcript.get("text", "")
 
     target = min(TARGET_DURATION, max(MIN_DURATION, video_duration))
+    asr_lang = (os.getenv("AI_ASR_LANGUAGE", "") or "").strip().lower()
+    output_lang = (os.getenv("AI_OUTPUT_LANGUAGE", "en") or "en").strip().lower()
+    # Always produce on-screen text in natural English (user-facing output).
+    lang_rule = "- IMPORTANT: Write hook, title, and reason in natural, clear English only, even if the transcript/audio is in another language.\n"
     prompt = f"""You are a short-form video editor optimizing for YouTube Shorts retention.
 
 Given the transcript of a raw video (with timestamps in seconds), pick the SINGLE best contiguous
@@ -1029,8 +1110,8 @@ Rules:
 - Start at a moment that works as a HOOK (surprising, emotional, bold claim, curiosity gap).
 - The segment must make sense on its own (no missing context).
 - Prefer a segment with a clear payoff/punchline/insight.
-- Hook text must be <= 8 words, punchy, ALL CAPS or Title Case, no hashtags.
-- Do NOT start with greetings like "hey guys" or "welcome back".
+- Hook text must be <= 8 words, punchy, no hashtags.
+{lang_rule}- Do NOT start with greetings like "hey guys" or "welcome back".
 
 Video duration: {video_duration:.2f}s
 
@@ -1038,37 +1119,59 @@ Return ONLY valid JSON with this exact schema:
 {{
   "start": <number seconds>,
   "end": <number seconds>,
-  "hook": "<short punchy hook text shown on screen>",
-  "title": "<suggested youtube short title>",
-  "reason": "<one sentence why this segment will perform>"
+  "hook": "<short punchy English hook text shown on screen>",
+  "title": "<suggested English youtube short title>",
+  "reason": "<one English sentence why this segment will perform>"
 }}
 
 TRANSCRIPT:
 {transcript_text}
 """
 
-    completion = client.chat.completions.create(
-        model=config["llm_model"],
-        messages=[
-            {"role": "system", "content": "You output only valid JSON. No markdown, no commentary."},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.4,
-        max_tokens=400,
-    )
-    raw = completion.choices[0].message.content.strip()
-    # Strip accidental code fences
-    raw = raw.replace("```json", "").replace("```", "").strip()
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        # Try to recover JSON object
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start != -1 and end != -1:
-            data = json.loads(raw[start : end + 1])
-        else:
-            raise RuntimeError(f"LLM returned invalid JSON: {raw[:500]}")
+    last_err = None
+    data = None
+    for model in models:
+        try:
+            print(f"      Trying model: {model}")
+            completion = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "You output only valid JSON. No markdown, no commentary."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.4,
+                max_tokens=400,
+            )
+            raw = completion.choices[0].message.content.strip()
+
+            # Strip accidental code fences and parse JSON. A model that returns
+            # invalid/broken JSON is treated as a failed model and the next one is tried.
+            raw = raw.replace("```json", "").replace("```", "").strip()
+            try:
+                candidate = json.loads(raw)
+            except json.JSONDecodeError:
+                j_start = raw.find("{")
+                j_end = raw.rfind("}")
+                if j_start == -1 or j_end == -1:
+                    raise ValueError("invalid JSON response")
+                candidate = json.loads(raw[j_start : j_end + 1])
+
+            # Basic validation before accepting this model's answer
+            c_start = float(candidate["start"])
+            c_end = float(candidate["end"])
+            if c_end <= c_start:
+                raise ValueError("invalid segment times")
+            data = candidate
+            print(f"      {model}: valid response")
+            break
+        except Exception as e:
+            last_err = e
+            if is_rate_limit_error(e):
+                print(f"      Limit reached for {model}; switching to next model...")
+            else:
+                print(f"      Model failed/invalid ({model}): {e}")
+    if data is None:
+        raise RuntimeError(f"All LLM models failed. Last error: {last_err}")
 
     start = clamp(float(data["start"]), 0, max(0, video_duration - 5))
     end = clamp(float(data["end"]), start + MIN_DURATION, min(video_duration, start + MAX_DURATION))
@@ -1168,23 +1271,20 @@ def detect_face_center(frame: np.ndarray) -> tuple[float, float]:
 def make_vertical_crop(
     frame: np.ndarray,
     face_center: tuple[float, float],
-    zoom: float = 1.0,
     out_w: int = OUTPUT_W,
     out_h: int = OUTPUT_H,
 ) -> np.ndarray:
-    """Crop/resize a frame to a 9:16 (or target aspect) box with optional zoom and face bias."""
+    """Crop/resize a frame to a 9:16 (or target aspect) box with face bias."""
     h, w = frame.shape[:2]
     target_aspect = out_w / out_h
-    # Base crop size (before zoom)
     crop_h = h
     crop_w = int(crop_h * target_aspect)
     if crop_w > w:
         crop_w = w
         crop_h = int(crop_w / target_aspect)
 
-    # Apply zoom (zoom > 1 means tighter crop)
-    crop_w = max(2, int(crop_w / zoom))
-    crop_h = max(2, int(crop_h / zoom))
+    crop_w = max(2, crop_w)
+    crop_h = max(2, crop_h)
 
     cx, cy = face_center
     # Bias x toward face center, keep y slightly above center for headroom
@@ -1405,7 +1505,6 @@ def build_short(
     words: List[Word],
     logo_path: Optional[str],
     output_path: str,
-    zoom_enabled: bool = True,
     keep_dimensions: bool = False,
     show_hook: bool = True,
     show_captions: bool = True,
@@ -1423,46 +1522,81 @@ def build_short(
         enhance_settings = analyze_video_color(video_path, plan.start, duration)
 
     if keep_dimensions:
-        print("[3/5] Building video (original dimensions, no zoom)...")
+        print("[3/5] Building video (original dimensions)...")
         out_w, out_h = src.w, src.h
         video = src
         if enhance_settings:
             video = src.fl_image(lambda f: apply_color_enhancement(f, enhance_settings))
         layers = [video]
     else:
-        print("[3/5] Building 9:16 video with auto-zoom..." if zoom_enabled else "[3/5] Building 9:16 video (no zoom)...")
         out_w, out_h = OUTPUT_W, OUTPUT_H
-        # Detect face center from a representative frame (middle of clip)
-        try:
-            mid_frame = src.get_frame(min(duration / 2, duration - 0.1))
-            if enhance_settings:
-                mid_frame = apply_color_enhancement(mid_frame, enhance_settings)
-            face_center = detect_face_center(mid_frame)
-        except Exception:
-            face_center = (src.w / 2, src.h / 2)
-
-        def make_frame(t: float):
-            frame = src.get_frame(t)
-            if enhance_settings:
-                frame = apply_color_enhancement(frame, enhance_settings)
-            if zoom_enabled:
-                progress = t / max(duration, 0.1)
-                pulse = 0.015 * np.sin(2 * np.pi * t / 3.0)
-                zoom = ZOOM_START + (ZOOM_END - ZOOM_START) * progress + pulse
-            else:
-                zoom = 1.0
-            return make_vertical_crop(frame, face_center, zoom=zoom, out_w=VIDEO_BOX_W, out_h=VIDEO_BOX_H)
-
         from moviepy.video.VideoClip import VideoClip, ColorClip
+        bg_color = (12, 28, 68)  # dark blue gap fill
 
-        video = VideoClip(make_frame=make_frame, duration=duration)
-        video = video.set_audio(base.audio)
-        video = video.set_fps(base.fps or 30)
-        # Place the 9:16 video in the middle of the 9:16 canvas, leaving top/bottom gaps.
-        video = video.set_position((VIDEO_BOX_X, VIDEO_BOX_Y))
+        is_landscape = src.w > src.h
+        if is_landscape:
+            print("[3/5] Building vertical short from landscape video (fit width, no crop)...")
+            # Fit full-width, auto-height (preserve source ratio, no cropping)
+            fit_w = OUTPUT_W
+            fit_h = max(2, int(round(src.h * (fit_w / src.w))))
+            # Center the video; keep title/captions in top/bottom gaps when possible
+            video_y = (OUTPUT_H - fit_h) // 2
+            top_gap = video_y
+            bottom_gap = OUTPUT_H - (video_y + fit_h)
 
-        bg = ColorClip(size=(out_w, out_h), color=(0, 0, 0)).set_duration(duration)
-        layers = [bg, video]
+            def make_frame(t: float):
+                frame = src.get_frame(t)
+                if enhance_settings:
+                    frame = apply_color_enhancement(frame, enhance_settings)
+                img = Image.fromarray(frame).resize((fit_w, fit_h), Image.LANCZOS)
+                return np.array(img)
+
+            video = VideoClip(make_frame=make_frame, duration=duration)
+            video = video.set_audio(base.audio)
+            video = video.set_fps(base.fps or 30)
+            video = video.set_position((0, video_y))
+            bg = ColorClip(size=(out_w, out_h), color=bg_color).set_duration(duration)
+            layers = [bg, video]
+            # Store layout info for title/caption placement
+            layout = {
+                "top_gap": top_gap,
+                "bottom_gap": bottom_gap,
+                "video_y": video_y,
+                "video_h": fit_h,
+                "caption_width": OUTPUT_W - 120,
+            }
+        else:
+            print("[3/5] Building 9:16 video...")
+            # Detect face center from a representative frame (middle of clip)
+            try:
+                mid_frame = src.get_frame(min(duration / 2, duration - 0.1))
+                if enhance_settings:
+                    mid_frame = apply_color_enhancement(mid_frame, enhance_settings)
+                face_center = detect_face_center(mid_frame)
+            except Exception:
+                face_center = (src.w / 2, src.h / 2)
+
+            def make_frame(t: float):
+                frame = src.get_frame(t)
+                if enhance_settings:
+                    frame = apply_color_enhancement(frame, enhance_settings)
+                return make_vertical_crop(frame, face_center, out_w=VIDEO_BOX_W, out_h=VIDEO_BOX_H)
+
+            video = VideoClip(make_frame=make_frame, duration=duration)
+            video = video.set_audio(base.audio)
+            video = video.set_fps(base.fps or 30)
+            # Place the 9:16 video in the middle of the 9:16 canvas, leaving top/bottom gaps.
+            video = video.set_position((VIDEO_BOX_X, VIDEO_BOX_Y))
+
+            bg = ColorClip(size=(out_w, out_h), color=(0, 0, 0)).set_duration(duration)
+            layers = [bg, video]
+            layout = {
+                "top_gap": VIDEO_BOX_Y,
+                "bottom_gap": OUTPUT_H - CAPTION_AREA_TOP,
+                "video_y": VIDEO_BOX_Y,
+                "video_h": VIDEO_BOX_H,
+                "caption_width": OUTPUT_W - 120,
+            }
 
     # Title / hook in top gap, captions in bottom gap
     print("[4/5] Adding captions/logo...")
@@ -1481,11 +1615,11 @@ def build_short(
             )
             layers.append(hook_clip)
         else:
+            top_gap = layout["top_gap"]
             title_font = load_font(max(36, int(OUTPUT_H * 0.03)), title_text)
             title_img = render_hook_image(title_text, OUTPUT_W - 80, title_font)
             title_h = title_img.size[1]
-            top_gap = VIDEO_BOX_Y
-            title_y = max(6, (top_gap - title_h) // 2)
+            title_y = max(10, (top_gap - title_h) // 2) if top_gap >= title_h + 20 else 10
             title_clip = (
                 ImageClip(np.array(title_img))
                 .set_duration(duration)
@@ -1502,8 +1636,9 @@ def build_short(
             caption_width = out_w - 120
         else:
             caption_font = load_font(max(26, int(OUTPUT_H * 0.028)), caption_sample)
-            bottom_gap_h = OUTPUT_H - CAPTION_AREA_TOP
-            caption_width = OUTPUT_W - 120
+            bottom_gap_h = layout["bottom_gap"]
+            caption_area_top = layout["video_y"] + layout["video_h"]
+            caption_width = layout.get("caption_width", OUTPUT_W - 120)
         groups = group_words(words, per=WORDS_PER_CAPTION)
         for grp in groups:
             text = " ".join(w.text for w in grp).strip()
@@ -1519,8 +1654,8 @@ def build_short(
             else:
                 # Center caption block within the bottom gap
                 cap_h = cap_img.size[1]
-                cap_y = CAPTION_AREA_TOP + max(4, (bottom_gap_h - cap_h) // 2)
-                cap_y = min(cap_y, OUTPUT_H - cap_h - 4)
+                cap_y = caption_area_top + max(8, (bottom_gap_h - cap_h) // 2)
+                cap_y = min(cap_y, OUTPUT_H - cap_h - 8)
             cap_clip = (
                 ImageClip(np.array(cap_img))
                 .set_start(start)
@@ -1547,7 +1682,7 @@ def build_short(
             if keep_dimensions:
                 logo_pos = (out_w - logo_w - 40, 40)
             else:
-                logo_pos = (VIDEO_BOX_X + VIDEO_BOX_W - logo_w - 20, VIDEO_BOX_Y + 20)
+                logo_pos = (OUTPUT_W - logo_w - 24, layout["video_y"] + 16)
             logo_clip = (
                 ImageClip(logo_np)
                 .set_duration(duration)
@@ -1630,7 +1765,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--logo", "-l", default=None, help="Path to logo image (PNG recommended, optional)")
     p.add_argument("--duration", "-d", type=int, default=TARGET_DURATION, help="Target short duration in seconds (default: 45)")
     p.add_argument("--no-llm", action="store_true", help="Skip LLM; use heuristic segment selection")
-    p.add_argument("--no-zoom", action="store_true", help="Disable auto-zoom/punch-in motion")
     p.add_argument("--keep-dimensions", action="store_true", help="Keep original video dimensions (no 9:16 crop)")
     p.add_argument("--multi-clip", action="store_true", help="Pick and stitch multiple best dialogue clips from different timings")
     p.add_argument("--no-hook", action="store_true", help="Disable hook text overlay")
@@ -1643,13 +1777,27 @@ def parse_args() -> argparse.Namespace:
 def find_input_video() -> str | None:
     exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
     candidates = []
+    generated = []
     for folder in ["input", "."]:
         p = Path(folder)
         if not p.exists():
             continue
         for f in p.iterdir():
-            if f.is_file() and f.suffix.lower() in exts:
+            if not (f.is_file() and f.suffix.lower() in exts):
+                continue
+            name = f.name.lower()
+            looks_generated = (
+                name in {"short.mp4", "output.mp4", "final.mp4"}
+                or name.startswith(("short_", "output_", "final_"))
+                or "_short" in f.stem.lower()
+            )
+            if looks_generated:
+                generated.append(f)
+            else:
                 candidates.append(f)
+    if not candidates and generated:
+        print("      Warning: only generated-looking video found (e.g. short.mp4). Pass --input for the raw video.")
+        candidates = generated
     if not candidates:
         return None
     # pick most recently modified
@@ -1675,6 +1823,7 @@ def main():
     client = ensure_client(config)
     print(f"Using LLM API: {config['base_url']}")
     print(f"  LLM: {config['llm_model']}")
+    print(f"  Fallback models: {', '.join(config['llm_models'])}")
     print(f"  ASR: {config['asr_mode']} ({config['asr_model']})")
 
     # Probe duration
@@ -1744,7 +1893,13 @@ def main():
             print(f"[2/5] Heuristic segment (no LLM): {plan.start:.2f}s -> {plan.end:.2f}s")
             print(f"      Hook: {plan.hook}")
         else:
-            plan = pick_viral_segment(client, config, transcript, video_duration)
+            try:
+                plan = pick_viral_segment(client, config, transcript, video_duration)
+            except Exception as e:
+                print(f"      LLM pick failed ({e}); falling back to heuristic segment selection.")
+                plan = pick_viral_segment_heuristic(transcript, video_duration, target_duration=TARGET_DURATION)
+                print(f"[2/5] Heuristic segment: {plan.start:.2f}s -> {plan.end:.2f}s")
+                print(f"      Hook: {plan.hook}")
         # Verify/snap to dialogue boundaries so we don't cut mid-sentence
         print("      Verifying clip cut/alignment (4 passes)...")
         fixed = verify_and_fix_clips(
@@ -1773,6 +1928,35 @@ def main():
                 end_image_path = cand
                 break
 
+    # Finalize title/description first (used on-video and saved as txt)
+    out_dir = Path(args.output).resolve().parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    all_text = (transcript.get("text") or "").strip()
+    if not all_text:
+        all_text = " ".join((s.get("text") or "").strip() for s in transcript.get("segments", []))
+    hook_line = clean_hook(plan.hook or "", os.getenv("AI_ASR_LANGUAGE", ""))
+    title = (plan.title or "").strip()
+    if not title or title.lower() in {"viral short", "short video"}:
+        # Prefer a meaningful generated title instead of a generic placeholder
+        title = hook_line.strip()
+    if not title or looks_repetitive(title):
+        title = hook_line.strip() or (all_text[:70].strip() or "Must Watch")
+    if len(title) > 90:
+        title = title[:87].rstrip() + "..."
+    desc = (plan.reason or "").strip()
+    if not desc or desc.lower().startswith("heuristic"):
+        snippet = all_text[:220].strip() + ("..." if len(all_text) > 220 else "")
+        desc = f"{hook_line}\n\nIn this short: {snippet}\n\n#Shorts #Viral #Trending #YouTubeShorts #Reels #FYP"
+    meta_path = out_dir / "title_description.txt"
+    try:
+        meta_path.write_text(f"Title: {title}\n\nDescription:\n{desc}\n", encoding="utf-8")
+        print(f"Title/description saved to: {meta_path}")
+    except Exception as e:
+        print(f"Warning: could not write title/description: {e}")
+
+    # Use finalized title/hook on the video
+    plan = SegmentPlan(start=plan.start, end=plan.end, hook=hook_line, title=title, reason=plan.reason)
+
     # 4/5) Render
     build_short(
         video_path=stitched_input,
@@ -1780,36 +1964,12 @@ def main():
         words=words,
         logo_path=args.logo,
         output_path=args.output,
-        zoom_enabled=not args.no_zoom,
         keep_dimensions=args.keep_dimensions,
         show_hook=not args.no_hook,
         show_captions=not args.no_captions,
         color_enhance=not args.no_enhance,
         end_image_path=end_image_path,
     )
-
-    # Save viral title + description
-    try:
-        out_dir = Path(args.output).resolve().parent
-        out_dir.mkdir(parents=True, exist_ok=True)
-        all_text = (transcript.get("text") or "").strip()
-        if not all_text:
-            all_text = " ".join((s.get("text") or "").strip() for s in transcript.get("segments", []))
-        hook_line = (plan.hook or "Must Watch").strip()
-        title = (plan.title or "").strip()
-        if not title or title.lower() == "viral short":
-            title = hook_line.title()
-        if len(title) > 90:
-            title = title[:87].rstrip() + "..."
-        desc = (plan.reason or "").strip()
-        if not desc or desc.lower().startswith("heuristic"):
-            desc = f"{hook_line.capitalize()} 🔥\n\nIn this short: " + (all_text[:220].strip() + ("..." if len(all_text) > 220 else "")) + "\n\n#Shorts #Viral #Trending #YouTubeShorts #Reels #FYP"
-        meta_path = out_dir / "title_description.txt"
-        meta_path.write_text(f"Title: {title}\n\nDescription:\n{desc}\n", encoding="utf-8")
-        print(f"Title/description saved to: {meta_path}")
-    except Exception as e:
-        print(f"Warning: could not write title/description: {e}")
-
     if stitch_temp and os.path.exists(stitch_temp):
         try:
             os.remove(stitch_temp)

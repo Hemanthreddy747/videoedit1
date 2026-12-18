@@ -146,16 +146,67 @@ def is_rate_limit_error(err: Exception) -> bool:
 
 def looks_repetitive(text: str) -> bool:
     """Detect nonsense like 'స్లులులులు...' from weak ASR/hallucinations."""
-    compact = "".join((text or "").split())
+    raw = (text or "").strip()
+    compact = "".join(raw.split())
     if len(compact) < 8:
         return False
     if len(set(compact)) <= 3:
         return True
-    for n in (1, 2, 3):
+    # Repeated tail pattern (e.g. lulululu...)
+    for n in (1, 2, 3, 4):
         tail_len = n * 4
         if len(compact) >= tail_len and compact[-tail_len:] == compact[-n:] * 4:
             return True
+    # High ratio of one character dominating
+    most = max(compact.count(ch) for ch in set(compact))
+    if len(compact) >= 12 and (most / len(compact)) > 0.55:
+        return True
+    # Too few unique chars for length
+    if len(compact) >= 20 and len(set(compact)) <= 5:
+        return True
     return False
+
+
+def is_garbage_transcript(transcript: dict) -> bool:
+    """True when transcript looks unusable (hallucinated/repetitive/empty)."""
+    segments = transcript.get("segments", []) or []
+    texts = [(s.get("text") or "").strip() for s in segments if (s.get("text") or "").strip()]
+    if not texts:
+        return True
+    joined = " ".join(texts)
+    compact = "".join(joined.split())
+    if len(compact) < 10:
+        return True
+    if looks_repetitive(joined):
+        return True
+    bad = sum(1 for t in texts if looks_repetitive(t) or len("".join(t.split())) < 2)
+    if texts and (bad / len(texts)) >= 0.5:
+        return True
+    # mostly punctuation/symbols
+    letters = sum(ch.isalnum() for ch in compact)
+    if len(compact) >= 20 and (letters / max(1, len(compact))) < 0.5:
+        return True
+    return False
+
+
+def sanitize_english_text(text: str, fallback: str, max_len: int = 120) -> str:
+    """Return clean single-line English-safe text or fallback (no garbage)."""
+    candidate = " ".join((text or "").replace("\n", " ").split()).strip()
+    candidate = candidate.strip("\"'` ")
+    if not candidate or looks_repetitive(candidate):
+        return fallback
+    # Reject if it contains too many non-latin/non-common chars (likely wrong-script garbage)
+    weird = 0
+    for ch in candidate:
+        o = ord(ch)
+        if ch.isascii():
+            continue
+        if 0x00C0 <= o <= 0x024F:
+            continue
+        weird += 1
+    if weird > 0 and (weird / max(1, len(candidate))) > 0.15:
+        return fallback
+    return candidate[:max_len].strip() or fallback
 
 
 def default_hook(language: str = "") -> str:
@@ -170,7 +221,7 @@ def clean_hook(text: str, language: str = "") -> str:
         return default_hook(language)
     if any(looks_repetitive(word) for word in candidate.split()):
         return default_hook(language)
-    # Keep hook short and readable
+    candidate = sanitize_english_text(candidate, default_hook(language), max_len=60)
     return candidate[:60]
 
 
@@ -773,51 +824,8 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
         e = clamp(s + min(target_duration, max(10.0, best["dur"])), 0, video_duration)
         final = [(round(s, 3), round(e, 3))]
 
-    # Hook from selected hook clip
+    # Hook from selected hook clip (kept as first clip)
     first_text = (hook_item.get("text") or "").strip()
-    hook = clean_hook(" ".join(first_text.split()[:7]), os.getenv("AI_ASR_LANGUAGE", ""))
-    merged = []
-    pad = 0.2
-    for item in chosen:
-        s = max(0.0, item["start"] - pad)
-        e = min(video_duration, item["end"] + pad)
-        if merged and s <= merged[-1][1] + 1.0:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-        else:
-            merged.append((s, e))
-
-    # 5) Trim to target duration but don't create tiny tail clips
-    final = []
-    total = 0.0
-    for s, e in merged:
-        if total >= target_duration:
-            break
-        remain = target_duration - total
-        dur = e - s
-        if dur > remain:
-            # only cut if remainder is meaningful
-            if remain >= 5.0:
-                e = s + remain
-                dur = remain
-            else:
-                break
-        if dur >= 4.0:
-            final.append((round(s, 3), round(e, 3)))
-            total += dur
-
-    if not final:
-        # fallback: one meaningful continuous window
-        best = max(scored, key=lambda x: x["score"])
-        s = clamp(best["start"] - 0.2, 0, video_duration)
-        e = clamp(s + min(target_duration, max(10.0, best["dur"])), 0, video_duration)
-        final = [(round(s, 3), round(e, 3))]
-
-    # Hook from first chosen block
-    first_text = ""
-    for item in chosen:
-        if item.get("text"):
-            first_text = item["text"].strip()
-            break
     hook = clean_hook(" ".join(first_text.split()[:7]), os.getenv("AI_ASR_LANGUAGE", ""))
 
     plan = SegmentPlan(
@@ -1841,6 +1849,50 @@ def main():
         if float(seg.get("start", 0)) < 0:
             seg["start"] = 0.0
 
+    # Quality gate: never proceed with garbage transcript/captions.
+    if is_garbage_transcript(transcript):
+        recovered = None
+        asr_mode = str(config.get("asr_mode", "local")).lower()
+        if asr_mode == "local":
+            current_task = (os.getenv("AI_ASR_TASK", "") or ("translate" if (os.getenv("AI_OUTPUT_LANGUAGE", "en").lower().startswith("en")) else "transcribe")).lower()
+            alt_task = "transcribe" if current_task == "translate" else "translate"
+            print(f"      Transcript looked unusable/garbage. Retrying once with AI_ASR_TASK={alt_task}...")
+            os.environ["AI_ASR_TASK"] = alt_task
+            try:
+                recovered = _transcribe_local(input_path, config.get("asr_model", "small"))
+            except Exception as _e:
+                print(f"      Recovery transcription failed: {_e}")
+        if recovered and not is_garbage_transcript(recovered):
+            transcript = recovered
+            for seg in transcript.get("segments", []):
+                if float(seg.get("end", 0)) <= float(seg.get("start", 0)):
+                    seg["end"] = video_duration
+                if float(seg.get("start", 0)) < 0:
+                    seg["start"] = 0.0
+        else:
+            debug_path = os.path.splitext(args.output)[0] + ".transcript.debug.json"
+            try:
+                with open(debug_path, "w", encoding="utf-8") as f:
+                    json.dump(transcript, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+            raise RuntimeError(
+                "Transcription quality check failed (empty/repetitive/garbage output). "
+                "No captions were burned to avoid garbage. "
+                "Try a better model (AI_ASR_MODEL=medium or large-v3), set AI_ASR_LANGUAGE correctly, "
+                "or use AI_ASR_MODE=api with a reliable Whisper endpoint. "
+                f"Debug transcript saved to: {debug_path}"
+            )
+
+    # Save transcript for debugging/reuse
+    transcript_path = os.path.splitext(args.output)[0] + ".transcript.json"
+    try:
+        with open(transcript_path, "w", encoding="utf-8") as f:
+            json.dump(transcript, f, ensure_ascii=False, indent=2)
+        print(f"      Saved transcript: {transcript_path}")
+    except Exception:
+        pass
+
     # 2) Pick segment(s)
     stitched_input = input_path
     stitch_temp = None
@@ -1940,22 +1992,52 @@ def main():
         # Prefer a meaningful generated title instead of a generic placeholder
         title = hook_line.strip()
     if not title or looks_repetitive(title):
-        title = hook_line.strip() or (all_text[:70].strip() or "Must Watch")
+        title = hook_line.strip() or (all_text[:70].strip() or "Must-Watch Moment")
     if len(title) > 90:
         title = title[:87].rstrip() + "..."
-    desc = (plan.reason or "").strip()
-    if not desc or desc.lower().startswith("heuristic"):
-        snippet = all_text[:220].strip() + ("..." if len(all_text) > 220 else "")
-        desc = f"{hook_line}\n\nIn this short: {snippet}\n\n#Shorts #Viral #Trending #YouTubeShorts #Reels #FYP"
+
+    # Final safety sanitization (never output garbage text)
+    safe_hook = clean_hook(hook_line, os.getenv("AI_ASR_LANGUAGE", ""))
+    safe_title = sanitize_english_text(title, safe_hook or "Must-Watch Moment", max_len=100)
+    safe_desc_raw = (plan.reason or "").strip()
+    if not safe_desc_raw or safe_desc_raw.lower().startswith("heuristic") or looks_repetitive(safe_desc_raw):
+        snippet = " ".join(all_text.split())[:220].strip()
+        snippet = sanitize_english_text(snippet, "A powerful moment worth watching.", max_len=220)
+        safe_desc = f"{safe_hook}\n\n{snippet}\n\n#Shorts #Viral #YouTubeShorts"
+    else:
+        safe_desc = sanitize_english_text(safe_desc_raw, f"{safe_hook}\n\n#Shorts #Viral #YouTubeShorts", max_len=500)
+
+    plan = SegmentPlan(start=plan.start, end=plan.end, hook=safe_hook, title=safe_title, reason=safe_desc)
+
     meta_path = out_dir / "title_description.txt"
     try:
-        meta_path.write_text(f"Title: {title}\n\nDescription:\n{desc}\n", encoding="utf-8")
+        meta_path.write_text(
+            f"Title: {safe_title}\n\nHook (on-screen): {safe_hook}\n\nDescription:\n{safe_desc}\n",
+            encoding="utf-8",
+        )
         print(f"Title/description saved to: {meta_path}")
     except Exception as e:
         print(f"Warning: could not write title/description: {e}")
 
-    # Use finalized title/hook on the video
-    plan = SegmentPlan(start=plan.start, end=plan.end, hook=hook_line, title=title, reason=plan.reason)
+    # If words/captions are garbage, disable captions rather than burning nonsense.
+    caption_text = " ".join(w.text for w in words[:120]).strip()
+    show_captions_final = (not args.no_captions)
+    if show_captions_final and (not words or looks_repetitive(caption_text)):
+        print("      Caption quality check failed; disabling burned captions to avoid garbage.")
+        show_captions_final = False
+
+    # Save plan for debugging
+    plan_path = os.path.splitext(args.output)[0] + ".plan.json"
+    try:
+        with open(plan_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "start": plan.start, "end": plan.end, "hook": plan.hook,
+                "title": plan.title, "description": plan.reason,
+                "duration": round(plan.end - plan.start, 3),
+            }, f, ensure_ascii=False, indent=2)
+        print(f"      Saved plan: {plan_path}")
+    except Exception:
+        pass
 
     # 4/5) Render
     build_short(
@@ -1966,7 +2048,7 @@ def main():
         output_path=args.output,
         keep_dimensions=args.keep_dimensions,
         show_hook=not args.no_hook,
-        show_captions=not args.no_captions,
+        show_captions=show_captions_final,
         color_enhance=not args.no_enhance,
         end_image_path=end_image_path,
     )

@@ -8,3 +8,4 @@ imageio-ffmpeg>=0.4.9
 requests>=2.31.0
 faster-whisper>=1.0.0
 av>=12,<14
+fonttools>=4.40.0

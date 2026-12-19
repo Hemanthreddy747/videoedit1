@@ -3,38 +3,43 @@
 make_short.py
 -------------
 Turn a raw MP4 into a viral-style YouTube Short (9:16) with:
-  - dialogue transcription (free open-source ASR API)
-  - AI-picked viral segment + hook (free open-source LLM API)
+  - dialogue transcription (Cloudflare Whisper large-v3-turbo by default; local Whisper supported)
+  - AI-picked viral segment + hook (Cloudflare Workers AI by default)
   - burned-in captions
   - hook text overlay
   - logo overlay
 
-Default (universal/free):
-  - LLM: OpenRouter (OpenAI-compatible, many free models incl. Chinese open-source Qwen/DeepSeek)
-  - ASR: local faster-whisper (free, no API key, runs on your machine)
+Default:
+  - LLM: Cloudflare Workers AI (OpenAI-compatible chat completions)
+  - ASR: Cloudflare Whisper large-v3-turbo (accurate Telugu); set AI_ASR_MODE=local for offline Whisper
 
 Usage:
   python make_short.py --input raw.mp4 --logo logo.png --output short.mp4
 
 Requires:
   - ffmpeg installed and on PATH
-  - AI_API_KEY in .env (free at https://openrouter.ai/)
-  - AI_ASR_MODE=local (default) uses local Whisper; set AI_ASR_MODE=api to use an ASR API instead
+  - CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN in .env (Workers AI → Use REST API)
+  - AI_ASR_MODE=cloudflare (default) uses Cloudflare Whisper; local/other APIs are configurable
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import functools
 import json
 import os
+import shutil
+import subprocess
 import tempfile
-import textwrap
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
 import cv2
 import numpy as np
+import requests
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
@@ -51,9 +56,11 @@ from moviepy.editor import (
 # -----------------------------
 OUTPUT_W = 1080
 OUTPUT_H = 1920  # 9:16 Shorts canvas
-TARGET_DURATION = 45  # seconds, target viral short length
-MAX_DURATION = 58     # keep under 60s for Shorts
-MIN_DURATION = 20
+TARGET_DURATION = 45      # seconds, target viral short length
+DURATION_TOLERANCE = 15   # +/- allowance; dialogue completeness matters more than exact length
+MAX_DURATION = 60         # hard cap for YouTube Shorts
+MIN_DURATION = 10         # absolute floor when a very short target is requested
+ENDING_GAP_SECONDS = 2.0  # silent hold after the last spoken word before the video ends
 
 # Layout: 9:16 canvas (YouTube Short). Full-width video in the middle,
 # with a top gap for the title and a bottom gap for captions.
@@ -76,6 +83,7 @@ FONT_CANDIDATES = [
 UNICODE_FONT_CANDIDATES = [
     ("C:/Windows/Fonts/Nirmala.ttc", 1),   # Nirmala UI Bold
     ("C:/Windows/Fonts/Nirmala.ttc", 0),   # Nirmala UI Regular
+    ("C:/Windows/Fonts/Nirmala.ttc", 2),   # Nirmala UI Semilight
     ("C:/Windows/Fonts/NirmalaB.ttf", 0),
     ("C:/Windows/Fonts/NirmalaS.ttf", 0),
     ("C:/Windows/Fonts/Gautami.ttf", 0),
@@ -117,23 +125,132 @@ def _needs_unicode_font(text: str) -> bool:
     return any(ord(ch) > 255 for ch in (text or ""))
 
 
+def clean_caption_text(text: str) -> str:
+    """Drop ASR artifacts (U+FFFD, control chars) that no font can render cleanly."""
+    # Keep ZWJ/ZWNJ (U+200C/U+200D): Indic conjunct shaping depends on them.
+    cleaned = "".join(
+        " " if ch == "\ufffd" or unicodedata.category(ch) == "Cc" else ch
+        for ch in (text or "")
+    )
+    return " ".join(cleaned.split())
+
+
+@functools.lru_cache(maxsize=128)
+def _font_covers_chars(path: str, index: int, codepoints: tuple[int, ...]) -> bool:
+    """Verify a font actually contains the glyphs we need (fontTools is optional)."""
+    if not codepoints:
+        return True
+    try:
+        from fontTools.ttLib import TTCollection, TTFont
+
+        if path.lower().endswith(".ttc"):
+            collection = TTCollection(path)
+            font = collection.fonts[index] if index < len(collection.fonts) else None
+        else:
+            font = TTFont(path)
+        if font is None:
+            return False
+        cmap = font.getBestCmap() or {}
+        return all(cp in cmap for cp in codepoints)
+    except Exception:
+        # If verification is unavailable, allow the candidate and let PIL try it.
+        return True
+
+
 def load_font(size: int, text: str = "") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    codepoints = tuple(sorted({ord(ch) for ch in (text or "") if not ch.isspace()}))
+    forced = (os.getenv("AI_CAPTION_FONT") or "").strip()
     if _needs_unicode_font(text):
         candidates = list(UNICODE_FONT_CANDIDATES) + [(p, 0) for p in FONT_CANDIDATES]
     else:
         candidates = [(p, 0) for p in FONT_CANDIDATES] + list(UNICODE_FONT_CANDIDATES)
+    if forced:
+        candidates = [(forced, 0)] + candidates
+
+    fallback = None
     for p, index in candidates:
-        if not os.path.exists(p):
+        if not p or not os.path.exists(p):
             continue
         try:
-            return ImageFont.truetype(p, size=size, index=index)
+            font = ImageFont.truetype(p, size=size, index=index)
         except Exception:
             continue
-    return ImageFont.load_default()
+        if fallback is None:
+            fallback = font
+        if _font_covers_chars(p, index, codepoints):
+            return font
+    return fallback or ImageFont.load_default()
+
+
+def _grapheme_units(text: str) -> list[str]:
+    """Keep Indic base letters attached to their vowel/marks (never split mid-glyph)."""
+    units: list[str] = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        attached = (
+            not units
+            or unicodedata.combining(ch) > 0
+            or category in {"Mn", "Mc", "Me"}
+            or ch in {"\u200c", "\u200d"}
+        )
+        if attached and units:
+            units[-1] += ch
+        else:
+            units.append(ch)
+    return units
+
+
+def wrap_text_for_width(
+    text: str,
+    draw: ImageDraw.ImageDraw,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    stroke_width: int = 0,
+) -> list[str]:
+    """Word-aware, grapheme-safe wrapping measured in real pixels."""
+    max_width = max(12, int(max_width))
+
+    def text_width(value: str) -> float:
+        bbox = draw.textbbox((0, 0), value, font=font, stroke_width=stroke_width)
+        return float(bbox[2] - bbox[0])
+
+    lines: list[str] = []
+    current = ""
+    for word in (text or "").split():
+        candidate = f"{current} {word}" if current else word
+        if text_width(candidate) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = word
+        if text_width(current) > max_width:
+            # A single word is too wide: break only between grapheme clusters.
+            buf = ""
+            for unit in _grapheme_units(current):
+                next_buf = buf + unit
+                if buf and text_width(next_buf) > max_width:
+                    lines.append(buf)
+                    buf = unit
+                else:
+                    buf = next_buf
+            current = buf
+    if current:
+        lines.append(current)
+    return lines
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def duration_window(target_duration: float) -> tuple[float, float]:
+    """Allowed clip length range: target +/- DURATION_TOLERANCE, capped for Shorts."""
+    low = max(MIN_DURATION, float(target_duration) - DURATION_TOLERANCE)
+    high = min(MAX_DURATION, float(target_duration) + DURATION_TOLERANCE)
+    if low > high:
+        low = high
+    return low, high
 
 
 def is_rate_limit_error(err: Exception) -> bool:
@@ -225,58 +342,201 @@ def clean_hook(text: str, language: str = "") -> str:
     return candidate[:60]
 
 
-def _snap_to_segments(start: float, end: float, segments: list[dict], video_duration: float) -> tuple[float, float]:
-    """Snap clip boundaries to transcript segment boundaries without cutting mid-dialogue."""
-    if not segments:
+def _is_sentence_end(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(t) and t[-1] in ".?!।!?…"
+
+
+def _word_items(words: list[dict]) -> list[dict]:
+    items = []
+    for w in words or []:
+        txt = (w.get("word") or w.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            ws = float(w.get("start", 0))
+            we = float(w.get("end", ws))
+        except Exception:
+            continue
+        if we < ws:
+            ws, we = we, ws
+        items.append({"start": ws, "end": we, "text": txt})
+    items.sort(key=lambda x: (x["start"], x["end"]))
+    return items
+
+
+def _snap_to_segments(
+    start: float,
+    end: float,
+    segments: list[dict],
+    video_duration: float,
+    words: list[dict] | None = None,
+) -> tuple[float, float]:
+    """Snap clip boundaries to natural speech boundaries (no mid-word/mid-dialogue cuts).
+
+    Uses transcript segments plus word-level timestamps when available. For English/Telugu
+    audio this prefers starting at a word/segment start and ending at a sentence/pause
+    boundary so hooks and endings feel clean.
+    """
+    if not segments and not words:
         return start, end
 
-    # Snap start: prefer the start of the segment that contains/near the start point.
-    best_s = start
-    best_s_dist = 1.5
-    for seg in segments:
-        ss = float(seg.get("start", 0))
-        se = float(seg.get("end", ss))
-        # If start falls inside this segment, prefer that segment's start (don't cut in)
-        if ss - 0.2 <= start <= se + 0.2:
-            d = abs(ss - start)
-            if d <= best_s_dist:
-                best_s = ss
-                best_s_dist = d
-        else:
-            d = abs(ss - start)
-            if d < best_s_dist:
-                best_s = ss
-                best_s_dist = d
+    segs = []
+    for seg in segments or []:
+        txt = (seg.get("text") or "").strip()
+        try:
+            ss = float(seg.get("start", 0))
+            se = float(seg.get("end", ss))
+        except Exception:
+            continue
+        if se < ss:
+            ss, se = se, ss
+        if txt or (se - ss) > 0:
+            segs.append({"start": ss, "end": se, "text": txt})
+    segs.sort(key=lambda x: (x["start"], x["end"]))
 
-    # Snap end: never cut mid-segment; prefer extending to the segment end covering the end point.
+    witems = _word_items(words or [])
+
+    # --- Snap START ---
+    best_s = start
+    snapped_to_segment_start = False
+    # Prefer a segment whose range contains start.
+    containing = [s for s in segs if s["start"] - 0.25 <= start <= s["end"] + 0.25]
+    if containing:
+        # Start at that segment's beginning (don't cut into a sentence).
+        containing.sort(key=lambda s: abs(s["start"] - start))
+        best_s = containing[0]["start"]
+        snapped_to_segment_start = True
+    elif segs:
+        # Pick nearest segment start; prefer one slightly before start.
+        cand = []
+        for s in segs:
+            d = start - s["start"]  # positive => segment starts before chosen start
+            if -1.5 <= d <= 2.0:
+                cand.append((abs(d) + (0.0 if d >= 0 else 0.25), s["start"]))
+        if cand:
+            cand.sort()
+            best_s = cand[0][1]
+            snapped_to_segment_start = True
+
+    # Refine start using words (avoid cutting mid-word; prefer natural pause).
+    if witems:
+        # If we already snapped to a segment/dialogue start, keep it unless it cuts mid-word.
+        if snapped_to_segment_start:
+            mid_word = [w for w in witems if w["start"] + 0.05 < best_s < w["end"] - 0.05]
+            if mid_word:
+                best_s = min(w["start"] for w in mid_word)
+        else:
+            # word containing start
+            containing_w = [w for w in witems if w["start"] - 0.08 <= start <= w["end"] + 0.08]
+            if containing_w:
+                best_s = min(w["start"] for w in containing_w)
+            else:
+                # nearest word start around start
+                near = []
+                for w in witems:
+                    d = abs(w["start"] - start)
+                    if d <= 1.5:
+                        near.append((d, w["start"]))
+                if near:
+                    near.sort()
+                    best_s = near[0][1]
+        # if there is a clear pause before chosen start word, include from after pause
+        prev = [w for w in witems if w["end"] <= best_s + 0.05]
+        if prev:
+            gap = best_s - prev[-1]["end"]
+            # keep a tiny lead-in when starting after a pause
+            if gap >= 0.35:
+                best_s = max(prev[-1]["end"] + min(0.12, gap / 2), best_s - 0.15)
+
+    # --- Snap END ---
     best_e = end
     containing_end = None
-    for seg in segments:
-        ss = float(seg.get("start", 0))
-        se = float(seg.get("end", ss))
-        if ss - 0.2 <= end <= se + 0.2:
-            # End is inside a spoken segment -> extend to that segment's end
-            if containing_end is None or se > containing_end:
-                containing_end = se
+    containing_seg = None
+    for s in segs:
+        if s["start"] - 0.25 <= end <= s["end"] + 0.25:
+            if containing_end is None or s["end"] > containing_end:
+                containing_end = s["end"]
+                containing_seg = s
     if containing_end is not None:
-        # small tail padding so last word isn't chopped
-        best_e = containing_end + 0.25
-    else:
-        # Pick nearest segment end, preferring one slightly after end over one before
+        # If the containing segment ends with sentence punctuation, end there.
+        if containing_seg and _is_sentence_end(containing_seg.get("text", "")):
+            best_e = containing_end + 0.18
+        else:
+            # try to extend to the next sentence-ending segment if it's close
+            extended = containing_end
+            for s in segs:
+                if s["start"] < containing_end - 0.1:
+                    continue
+                if s["end"] > end + 4.0:
+                    break
+                extended = max(extended, s["end"])
+                if _is_sentence_end(s.get("text", "")):
+                    extended = s["end"]
+                    break
+            best_e = extended + 0.18
+    elif segs:
         candidates = []
-        for seg in segments:
-            se = float(seg.get("end", 0))
+        for s in segs:
+            se = s["end"]
             d = se - end  # positive means after
-            if -1.0 <= d <= 2.0:
-                candidates.append((abs(d) + (0 if d >= 0 else 0.4), se))
+            if -1.0 <= d <= 3.0:
+                score = abs(d) + (0.0 if d >= 0 else 0.35)
+                if _is_sentence_end(s.get("text", "")):
+                    score -= 0.2
+                candidates.append((score, se))
         if candidates:
             candidates.sort()
-            best_e = candidates[0][1] + 0.25
+            best_e = candidates[0][1] + 0.18
         else:
             best_e = end
 
+    # Refine end using word timestamps (never cut mid-word; prefer pause after sentence).
+    if witems:
+        # If end lands inside a word, extend to that word's end.
+        inside = [w for w in witems if w["start"] - 0.05 <= end <= w["end"] + 0.05]
+        if inside:
+            best_e = max(best_e, max(w["end"] for w in inside) + 0.08)
+
+        # Choose the last word that should be included around best_e.
+        last_idx = None
+        for i, w in enumerate(witems):
+            if w["end"] <= best_e + 0.35:
+                last_idx = i
+            elif w["start"] > best_e + 1.0:
+                break
+        if last_idx is not None:
+            # Prefer to end at a sentence-ending word or a natural pause gap.
+            chosen = last_idx
+            # Look ahead slightly for a sentence-ending word.
+            for j in range(last_idx, min(len(witems), last_idx + 8)):
+                w = witems[j]
+                if w["end"] > end + 4.0:
+                    break
+                chosen = j
+                if _is_sentence_end(w["text"]):
+                    break
+                nxt = witems[j + 1] if j + 1 < len(witems) else None
+                if nxt and (nxt["start"] - w["end"]) >= 0.35 and w["end"] >= end - 0.5:
+                    break
+            end_word = witems[chosen]
+            nxt = witems[chosen + 1] if chosen + 1 < len(witems) else None
+            if nxt:
+                gap = max(0.0, nxt["start"] - end_word["end"])
+                # End in the pause between words (natural boundary), not mid-next-word.
+                if gap >= 0.2:
+                    best_e = end_word["end"] + min(0.18, gap / 2)
+                else:
+                    best_e = end_word["end"] + 0.08
+            else:
+                best_e = end_word["end"] + 0.12
+
     s = clamp(best_s, 0, video_duration)
     e = clamp(best_e, 0, video_duration)
+    # Keep a small safety margin from exact EOF.
+    if e > video_duration - 0.05:
+        e = max(s, video_duration - 0.05)
+
     if e - s < 0.8:
         # fallback to original if snapping broke it
         s, e = clamp(start, 0, video_duration), clamp(end, 0, video_duration)
@@ -307,7 +567,9 @@ def verify_and_fix_clips(clips: list[tuple[float, float]], transcript: dict, vid
                 return True
         return False
 
-    current = list(clips)
+    # Snap once up front. Re-snapping on every pass keeps extending the end and
+    # drifts the clip well past the intended duration window.
+    current = [(_snap_to_segments(s, e, segments, video_duration, words)) for s, e in clips]
     for pass_no in range(1, 5):
         fixed = []
         # Pass-specific adjustments
@@ -318,8 +580,7 @@ def verify_and_fix_clips(clips: list[tuple[float, float]], transcript: dict, vid
             e = clamp(e, 0, video_duration)
             if e <= s:
                 continue
-            # (2) snap to dialogue boundaries
-            s, e = _snap_to_segments(s, e, segments, video_duration)
+            # (2) boundaries are already snapped to dialogue once before the loop
             # minimum duration (avoid micro-clips)
             if e - s < 4.0:
                 # try to extend to include nearby segments for a meaningful clip
@@ -376,35 +637,34 @@ def verify_and_fix_clips(clips: list[tuple[float, float]], transcript: dict, vid
                 elif idx == 0 and preserve_first_as_hook:
                     speech_ok.append((s, e))  # keep hook position even if detection missed
 
-        # enforce total duration (avoid micro clips) but don't cut mid-dialogue
+        # Enforce a flexible duration window (target +/- tolerance), but prefer
+        # finishing dialogue over hitting an exact second count.
+        min_total, max_total = duration_window(target_duration)
         final = []
         total = 0.0
         for idx, (s, e) in enumerate(speech_ok):
-            if total >= target_duration:
+            if final and total >= min_total:
                 break
-            remain = target_duration - total
+            remain = max_total - total
+            if remain <= 0:
+                break
             if e - s > remain + 0.3:
-                if remain < 4.0 and not (idx == 0 and preserve_first_as_hook):
-                    continue
                 cut = s + remain
-                # Prefer a segment end that completes dialogue:
-                # 1) last segment end within the allowed window (keeps clip near target)
-                # 2) otherwise the next segment end just after cut (finishes the sentence)
-                best_cut = None
-                for seg in segments:
-                    se = float(seg.get("end", 0)) + 0.25
-                    if s + 1.0 <= se <= cut + 0.3:
-                        if best_cut is None or se > best_cut:
-                            best_cut = se
-                if best_cut is None:
+                if idx == len(speech_ok) - 1:
+                    # The last clip must finish the sentence, even if that runs a
+                    # little past the duration window. Never cut on a spoken word.
+                    cut = _snap_to_segments(s, cut, segments, video_duration, words)[1]
+                else:
+                    # Prefer the last dialogue boundary inside the allowance, otherwise
+                    # the next boundary just after it so the sentence finishes cleanly.
+                    best_cut = None
                     for seg in segments:
                         se = float(seg.get("end", 0)) + 0.25
-                        if cut < se <= cut + 2.5:
-                            best_cut = se
-                            break
-                if best_cut is None:
-                    best_cut = cut
-                e = min(e, best_cut)
+                        if s + 1.0 <= se <= cut + 2.5:
+                            if best_cut is None or se > best_cut:
+                                best_cut = se
+                    cut = best_cut if best_cut is not None else cut
+                e = min(e, max(cut, s))
             if e - s >= 3.0 or (idx == 0 and preserve_first_as_hook and e - s >= 1.5):
                 final.append((round(s, 3), round(e, 3)))
                 total += e - s
@@ -425,6 +685,7 @@ def pick_viral_segment_heuristic(transcript: dict, video_duration: float, target
     segments = transcript.get("segments", []) or []
     words = transcript.get("words", []) or []
     target = min(MAX_DURATION, max(MIN_DURATION, target_duration))
+    low, high = duration_window(target)
 
     # Candidate start points: segment starts, but skip very first 2s of video if possible
     starts = []
@@ -473,8 +734,14 @@ def pick_viral_segment_heuristic(transcript: dict, video_duration: float, target
             best_score = sc
             best_start = st
 
-    start = clamp(best_start, 0, max(0, video_duration - target))
-    end = clamp(start + target, start + MIN_DURATION, min(video_duration, start + MAX_DURATION))
+    low = min(low, video_duration)
+    high = min(high, video_duration)
+    if high < low:
+        low = high
+    start = clamp(best_start, 0, max(0.0, video_duration - low))
+    window_high = min(high, video_duration - start)
+    window_low = min(low, window_high)
+    end = clamp(start + target, start + window_low, start + window_high)
 
     # Build a simple hook from the first meaningful words in the window
     hook_words = []
@@ -550,10 +817,16 @@ def pick_best_clips_llm_multi(client, config: dict, transcript: dict, video_dura
                 o += max(0.0, min(e1, e2) - max(s1, s2))
         return o
 
+    low, high = duration_window(target_duration)
     for r in results:
         consensus = sum(overlap(r["clips"], o["clips"]) for o in results if o is not r)
-        # prefer reasonable total duration and some consensus
-        dur_penalty = abs(r["total"] - target_duration) * 0.2
+        # only penalize results outside the allowed duration window
+        if r["total"] < low:
+            dur_penalty = (low - r["total"]) * 0.2
+        elif r["total"] > high:
+            dur_penalty = (r["total"] - high) * 0.2
+        else:
+            dur_penalty = 0.0
         r["score"] = consensus - dur_penalty + len(r["clips"]) * 0.5
 
     results.sort(key=lambda x: x["score"], reverse=True)
@@ -567,6 +840,7 @@ def pick_best_clips_llm(client, config: dict, transcript: dict, video_duration: 
     Use LLM to pick multiple meaningful dialogue clips from different timings.
     Returns (clips, plan) where clips are (start,end) in source seconds.
     """
+    low, high = duration_window(target_duration)
     segments = transcript.get("segments", []) or []
     lines = []
     for s in segments:
@@ -582,15 +856,16 @@ def pick_best_clips_llm(client, config: dict, transcript: dict, video_duration: 
 From this transcript, pick a FEW meaningful clips (not many micro-clips) that together form one coherent, high-retention short video.
 
 Rules:
-- First understand the whole message/story of the audio.
+- The audio may be English or Telugu. First understand the full dialogue/message from the transcript.
 - Select only necessary parts that carry the message.
-- Prefer FEWER, LONGER clips (each 6–20 seconds) that contain complete thoughts/sentences.
+- Prefer FEWER, LONGER clips (each 6-20 seconds) that contain complete thoughts/sentences.
 - Do NOT create micro-clips (avoid clips under 5 seconds unless absolutely needed).
-- Total combined duration: {max(20, target_duration-10)} to {min(60, target_duration+10)} seconds (aim ~{target_duration}s).
+- Total combined duration: {int(low)} to {int(high)} seconds (target ~{int(target_duration)}s, but finishing a complete thought is more important than hitting an exact length).
 - The FIRST clip must be the strongest HOOK (a real video moment from the audio) that makes people stop scrolling and keep watching. It can come from anywhere in the video.
+- Hook start MUST be a natural sentence/dialogue start with immediate context; no dead air, no greeting, no mid-word start.
 - After the hook clip, place the remaining clips in chronological order so the story flows naturally and makes sense.
 - Remove filler, greetings, repetition, dead air, and off-topic parts.
-- Each clip boundary must be at a natural sentence/dialogue boundary.
+- Every clip start/end MUST be at a natural sentence/dialogue boundary (never cut mid-word or mid-sentence). End on a completed thought/pause.
 - IMPORTANT: Write the hook, title, description, and all on-screen text in natural, clear English only, even if the audio/transcript is in another language.
 - Return ONLY valid JSON.
 
@@ -633,24 +908,56 @@ TRANSCRIPT:
             e = clamp(s + 6.0, 0, video_duration)
         if e - s >= 3.0:
             clips.append((round(s, 3), round(e, 3)))
-    # clean overlaps/order
-    clips.sort()
+    # clean overlaps/order: keep first clip as HOOK, sort the rest chronologically
+    if clips:
+        hook = clips[0]
+        rest = sorted(clips[1:])
+        ordered = [hook] + rest
+    else:
+        ordered = []
     cleaned = []
-    for s, e in clips:
-        if cleaned and s < cleaned[-1][1]:
-            s = cleaned[-1][1]
+    for idx, (s, e) in enumerate(ordered):
+        if cleaned:
+            prev_s, prev_e = cleaned[-1]
+            if idx == 0:
+                pass
+            elif s < prev_e:
+                # don't trim the hook; trim later clips
+                if prev_s == cleaned[0][0] and prev_e == cleaned[0][1] and len(cleaned) == 1:
+                    s = max(s, prev_e)
+                else:
+                    s = max(s, prev_e)
         if e - s >= 0.5:
-            cleaned.append((s, e))
+            cleaned.append((round(s, 3), round(e, 3)))
+    # remove any non-hook clip that overlaps the hook
+    if len(cleaned) > 1:
+        hs, he = cleaned[0]
+        fixed2 = [cleaned[0]]
+        for s, e in cleaned[1:]:
+            if s < he and e > hs:
+                s = he
+            if e - s >= 0.5:
+                fixed2.append((round(s, 3), round(e, 3)))
+        cleaned = fixed2
     clips = cleaned
-    # enforce duration
+    # enforce flexible duration, preferring a dialogue boundary over an exact cut
     final = []
     total = 0.0
     for s, e in clips:
-        if total >= target_duration + 10:
+        if final and total >= low:
             break
-        remain = target_duration + 10 - total
-        if e - s > remain:
-            e = s + remain
+        remain = high - total
+        if remain <= 0:
+            break
+        if e - s > remain + 0.3:
+            cut = s + remain
+            boundary = None
+            for seg in segments:
+                se = float(seg.get("end", 0)) + 0.25
+                if s + 1.0 <= se <= cut + 2.5:
+                    if boundary is None or se > boundary:
+                        boundary = se
+            e = min(e, boundary if boundary is not None else cut)
         if e - s >= 0.5:
             final.append((s, e))
             total += e - s
@@ -671,6 +978,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
     Pick a FEW meaningful dialogue clips (not micro-clips) from different timings.
     Heuristic fallback: group transcript into meaningful blocks, score blocks, keep best.
     """
+    low, high = duration_window(target_duration)
     segments = transcript.get("segments", []) or []
     if not segments:
         return [(0.0, min(video_duration, target_duration))], SegmentPlan(0, min(video_duration, target_duration), "WATCH THIS", "Viral Short", "No segments")
@@ -764,7 +1072,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
     for item in rest_ranked:
         if item is hook_item:
             continue
-        if total >= target_duration:
+        if total >= low:
             break
         if any(not (item["end"] <= c["start"] or item["start"] >= c["end"]) for c in chosen + rest):
             continue
@@ -772,7 +1080,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
             continue
         rest.append(item)
         total += (item["end"] - item["start"])
-        if len(rest) >= 3 and total >= target_duration * 0.9:
+        if len(rest) >= 3 and total >= low * 0.9:
             break
 
     rest.sort(key=lambda x: x["start"])
@@ -799,20 +1107,26 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
             merged.append((s, e))
 
     # If hook ended up adjacent to next in original timeline, keep them separate (hook stays first)
-    # 5) Trim to target duration but don't create tiny tail clips
+    # 5) Trim to the allowed duration window but don't create tiny tail clips
     final = []
     total = 0.0
     for idx, (s, e) in enumerate(merged):
-        if total >= target_duration:
+        if final and total >= low:
             break
-        remain = target_duration - total
+        remain = high - total
         dur = e - s
-        if dur > remain:
-            if remain >= 5.0:
-                e = s + remain
-                dur = remain
-            else:
-                break
+        if remain <= 0:
+            break
+        if dur > remain + 0.3:
+            cut = s + remain
+            boundary = None
+            for seg in segments:
+                se = float(seg.get("end", 0)) + 0.25
+                if s + 1.0 <= se <= cut + 2.5:
+                    if boundary is None or se > boundary:
+                        boundary = se
+            e = min(e, boundary if boundary is not None else cut)
+            dur = e - s
         if dur >= 4.0:
             final.append((round(s, 3), round(e, 3)))
             total += dur
@@ -821,7 +1135,7 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
         # fallback: one meaningful continuous window
         best = max(scored, key=lambda x: x["score"])
         s = clamp(best["start"] - 0.2, 0, video_duration)
-        e = clamp(s + min(target_duration, max(10.0, best["dur"])), 0, video_duration)
+        e = clamp(s + min(high, max(low, best["dur"])), 0, video_duration)
         final = [(round(s, 3), round(e, 3))]
 
     # Hook from selected hook clip (kept as first clip)
@@ -840,21 +1154,46 @@ def pick_best_clips_heuristic(transcript: dict, video_duration: float, target_du
 
 def get_ai_config() -> dict:
     load_dotenv()
-    api_key = (
-        os.getenv("AI_API_KEY")
-        or os.getenv("OPENCODE_API_KEY")
-        or os.getenv("GROQ_API_KEY")
-        or os.getenv("SILICONFLOW_API_KEY")
-        or os.getenv("OPENROUTER_API_KEY")
-    )
-    base_url = os.getenv("AI_BASE_URL", "https://opencode.ai/inference/openai/v1").rstrip("/")
-    llm_model = os.getenv("AI_LLM_MODEL", "big-pickle")
-    llm_models_raw = os.getenv("AI_LLM_MODELS", "").strip()
-    if llm_models_raw:
-        llm_models = [m.strip() for m in llm_models_raw.split(",") if m.strip()]
+
+    opencode_default = "https://opencode.ai/inference/openai/v1"
+    account_id = (
+        os.getenv("CLOUDFLARE_ACCOUNT_ID") or os.getenv("CF_ACCOUNT_ID") or ""
+    ).strip()
+    base_url = (os.getenv("AI_BASE_URL") or "").strip().rstrip("/")
+
+    # If a Cloudflare account ID is present, switch the default OpenAI-compatible
+    # endpoint over to Workers AI automatically.
+    if account_id and (not base_url or base_url == opencode_default):
+        base_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+
+    is_cloudflare = "api.cloudflare.com" in base_url.lower()
+    if is_cloudflare and not account_id and "/accounts/" in base_url:
+        account_id = base_url.split("/accounts/", 1)[1].split("/", 1)[0].strip()
+
+    if is_cloudflare:
+        api_key = (
+            os.getenv("CLOUDFLARE_API_TOKEN")
+            or os.getenv("CF_API_TOKEN")
+            or os.getenv("AI_API_KEY")
+            or ""
+        ).strip()
+        default_llm_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+        fallback_models = [
+            "@cf/mistralai/mistral-small-3.1-24b-instruct",
+            "@cf/meta/llama-4-scout-17b-16e-instruct",
+            "@cf/qwen/qwen2.5-coder-32b-instruct",
+        ]
     else:
-        # Default: if one free model hits its usage limit, try the next one.
-        llm_models = [llm_model]
+        api_key = (
+            os.getenv("AI_API_KEY")
+            or os.getenv("OPENCODE_API_KEY")
+            or os.getenv("GROQ_API_KEY")
+            or os.getenv("SILICONFLOW_API_KEY")
+            or os.getenv("OPENROUTER_API_KEY")
+            or ""
+        ).strip()
+        base_url = base_url or opencode_default
+        default_llm_model = "big-pickle"
         fallback_models = [
             "deepseek-v4.1-flash-free",
             "flint-v1.1-free",
@@ -868,24 +1207,54 @@ def get_ai_config() -> dict:
             "subq-savant-1.4-free",
             "tidepool-alpha-free",
         ]
+
+    llm_model = (os.getenv("AI_LLM_MODEL") or default_llm_model).strip()
+    llm_models_raw = (os.getenv("AI_LLM_MODELS") or "").strip()
+    if llm_models_raw:
+        llm_models = [m.strip() for m in llm_models_raw.split(",") if m.strip()]
+    else:
+        # If the first model is unavailable/rate-limited, try the next one.
+        llm_models = [llm_model]
         for m in fallback_models:
             if m not in llm_models:
                 llm_models.append(m)
-    asr_mode = os.getenv("AI_ASR_MODE", "local").strip().lower()  # "local" or "api"
-    asr_model = os.getenv("AI_ASR_MODEL", "small")  # local whisper size, or API model name
 
-    if not api_key or api_key in (
+    # Cloudflare accounts default to Cloudflare Whisper; local remains available.
+    default_asr_mode = "cloudflare" if is_cloudflare else "local"
+    asr_mode = (os.getenv("AI_ASR_MODE") or default_asr_mode).strip().lower()  # local/cloudflare/api
+    default_asr_model = "@cf/openai/whisper-large-v3-turbo" if asr_mode == "cloudflare" else "small"
+    asr_model = (os.getenv("AI_ASR_MODEL") or default_asr_model).strip()
+
+    placeholders = {
+        "your_cloudflare_api_token_here",
         "your_opencode_console_api_key_here",
         "your_openrouter_api_key_here",
         "your_siliconflow_api_key_here",
         "your_groq_api_key_here",
-    ):
+    }
+    if not api_key or api_key in placeholders:
+        if is_cloudflare:
+            raise SystemExit(
+                "Missing Cloudflare API token. Set CLOUDFLARE_API_TOKEN in .env "
+                "(Workers AI → Use REST API → Create API Token)."
+            )
         raise SystemExit(
             "Missing AI_API_KEY. Create an OpenCode Console API key at https://opencode.ai/console "
             "(Account -> Personal API keys) and set it in .env (see .env.example)."
         )
+    if is_cloudflare and (not account_id or account_id.startswith("your_")):
+        raise SystemExit(
+            "Missing CLOUDFLARE_ACCOUNT_ID. Copy the Account ID from "
+            "Cloudflare dashboard → Workers AI → Use REST API."
+        )
+    if asr_mode == "cloudflare" and not is_cloudflare:
+        raise SystemExit(
+            "AI_ASR_MODE=cloudflare requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in .env."
+        )
 
     return {
+        "provider": "cloudflare" if is_cloudflare else "openai-compatible",
+        "account_id": account_id if is_cloudflare else "",
         "api_key": api_key,
         "base_url": base_url,
         "llm_model": llm_model,
@@ -907,13 +1276,17 @@ def ensure_client(config: dict):
 def transcribe_video(client, config: dict, video_path: str) -> dict:
     """
     Transcribe video audio.
-    - AI_ASR_MODE=local (default): uses faster-whisper locally (free, no key). 
+    - AI_ASR_MODE=cloudflare: uses Cloudflare Whisper (best for Telugu).
+    - AI_ASR_MODE=local: uses faster-whisper locally (free, no key).
     - AI_ASR_MODE=api: uses an OpenAI-compatible /audio/transcriptions endpoint.
     Returns a dict with 'text', 'segments', and optionally 'words'.
     """
     asr_mode = config.get("asr_mode", "local")
     asr_model = config.get("asr_model", "small")
 
+    if asr_mode == "cloudflare":
+        print(f"[1/5] Transcribing audio with Cloudflare Whisper ({asr_model})...")
+        return _transcribe_cloudflare(video_path, config)
     if asr_mode == "local":
         print(f"[1/5] Transcribing audio locally with faster-whisper ({asr_model})...")
         return _transcribe_local(video_path, asr_model)
@@ -990,6 +1363,152 @@ def _transcribe_local(video_path: str, model_size: str) -> dict:
         )
     print(f"      Transcribed {len(data['segments'])} segments, {len(data.get('words', []))} words.")
     return data
+
+
+def _transcribe_cloudflare(video_path: str, config: dict) -> dict:
+    """Transcribe via Cloudflare Whisper in small chunks (keeps request size low)."""
+    account_id = (config.get("account_id") or "").strip()
+    token = (config.get("api_key") or "").strip()
+    model = (config.get("asr_model") or "@cf/openai/whisper-large-v3-turbo").strip()
+    if not account_id or not token:
+        raise RuntimeError("Cloudflare ASR needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.")
+
+    asr_language = (os.getenv("AI_ASR_LANGUAGE", "") or "").strip() or None
+    output_language = (os.getenv("AI_OUTPUT_LANGUAGE", "en") or "en").strip().lower()
+    asr_task = (os.getenv("AI_ASR_TASK", "") or "").strip().lower()
+    if not asr_task:
+        asr_task = "translate" if output_language.startswith("en") else "transcribe"
+    if asr_task not in {"transcribe", "translate"}:
+        asr_task = "transcribe"
+
+    # A forced prompt can bias Whisper toward wrong spellings; only send it if explicitly requested.
+    initial_prompt = (os.getenv("AI_ASR_INITIAL_PROMPT") or "").strip()
+
+    def _ffmpeg_bin() -> str:
+        found = shutil.which("ffmpeg")
+        if found:
+            return found
+        try:
+            import imageio_ffmpeg
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return "ffmpeg"
+
+    try:
+        chunk_seconds = max(10, min(300, int(os.getenv("AI_ASR_CHUNK_SECONDS", "60") or 60)))
+    except ValueError:
+        chunk_seconds = 60
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    audio_path = extract_audio(video_path)
+    tmp_dir = tempfile.mkdtemp(prefix="cf_asr_")
+    try:
+        probe = VideoFileClip(video_path)
+        duration = float(probe.duration or 0)
+        probe.close()
+        if duration <= 0:
+            raise RuntimeError("Could not determine video duration for Cloudflare ASR chunking.")
+
+        ffmpeg = _ffmpeg_bin()
+        chunks: list[tuple[float, str]] = []
+        start = 0.0
+        idx = 0
+        while start < duration:
+            chunk_path = os.path.join(tmp_dir, f"chunk_{idx:04d}.mp3")
+            cmd = [
+                ffmpeg, "-y",
+                "-ss", f"{start:.3f}",
+                "-t", f"{chunk_seconds}",
+                "-i", audio_path,
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
+                chunk_path,
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            chunks.append((start, chunk_path))
+            start += chunk_seconds
+            idx += 1
+        if not chunks:
+            raise RuntimeError("No audio chunks were produced for Cloudflare ASR.")
+
+        segments_out: list[dict] = []
+        words_out: list[dict] = []
+        text_parts: list[str] = []
+
+        for i, (offset, chunk_path) in enumerate(chunks, 1):
+            end = min(duration, offset + chunk_seconds)
+            print(f"      Cloudflare ASR {i}/{len(chunks)}: {offset:.0f}s-{end:.0f}s")
+            with open(chunk_path, "rb") as f:
+                payload = {
+                    "audio": base64.b64encode(f.read()).decode("ascii"),
+                    "task": asr_task,
+                    "vad_filter": True,
+                    "beam_size": 5,
+                    "condition_on_previous_text": False,
+                }
+            if asr_language:
+                payload["language"] = asr_language
+            if initial_prompt:
+                payload["initial_prompt"] = initial_prompt
+
+            resp = requests.post(url, headers=headers, json=payload, timeout=300)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                # One immediate retry for transient capacity/rate-limit errors.
+                resp = requests.post(url, headers=headers, json=payload, timeout=300)
+            if not resp.ok:
+                raise RuntimeError(f"Cloudflare ASR failed ({resp.status_code}): {resp.text[:300]}")
+
+            body = resp.json()
+            result = body.get("result", body) if isinstance(body, dict) else body
+            if isinstance(result, list):
+                result = result[0] if result else {}
+            if isinstance(result, str):
+                result = {"text": result}
+            if not isinstance(result, dict):
+                result = {}
+
+            chunk_text = (result.get("text") or "").strip()
+            if chunk_text:
+                text_parts.append(chunk_text)
+
+            for seg in result.get("segments") or []:
+                seg_text = (seg.get("text") or "").strip()
+                seg_start = float(seg.get("start", 0)) + offset
+                seg_end = float(seg.get("end", 0)) + offset
+                if seg_text:
+                    segments_out.append({"start": seg_start, "end": seg_end, "text": seg_text})
+                for w in seg.get("words") or []:
+                    word = (w.get("word") or "").strip()
+                    if not word:
+                        continue
+                    words_out.append({
+                        "word": word,
+                        "start": float(w.get("start", 0)) + offset,
+                        "end": float(w.get("end", 0)) + offset,
+                    })
+
+            if not (result.get("segments") or chunk_text):
+                print(f"      Warning: chunk {i} returned no speech.")
+
+        if not segments_out and not text_parts:
+            raise RuntimeError("Cloudflare ASR returned no text. Check audio/language settings.")
+        if not segments_out and text_parts:
+            segments_out = [{"start": 0.0, "end": duration, "text": " ".join(text_parts)}]
+
+        return {
+            "text": " ".join(text_parts).strip(),
+            "segments": segments_out,
+            "words": words_out,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            os.unlink(audio_path)
+        except Exception:
+            pass
 
 
 def _transcribe_api(client, config: dict, video_path: str) -> dict:
@@ -1104,6 +1623,7 @@ def pick_viral_segment(client, config: dict, transcript: dict, video_duration: f
         transcript_text = transcript.get("text", "")
 
     target = min(TARGET_DURATION, max(MIN_DURATION, video_duration))
+    low, high = duration_window(target)
     asr_lang = (os.getenv("AI_ASR_LANGUAGE", "") or "").strip().lower()
     output_lang = (os.getenv("AI_OUTPUT_LANGUAGE", "en") or "en").strip().lower()
     # Always produce on-screen text in natural English (user-facing output).
@@ -1114,8 +1634,11 @@ Given the transcript of a raw video (with timestamps in seconds), pick the SINGL
 segment for a viral YouTube Short.
 
 Rules:
-- Segment length: {MIN_DURATION}-{MAX_DURATION} seconds (aim for ~{int(target)}s).
-- Start at a moment that works as a HOOK (surprising, emotional, bold claim, curiosity gap).
+- Segment length: {int(low)}-{int(high)} seconds (target ~{int(target)}s, but finish the sentence/idea naturally even if slightly shorter or longer).
+- The audio may be English or Telugu; understand the dialogue meaning from the transcript and pick the moment with the clearest, strongest hook.
+- Start at a moment that works as a HOOK (surprising, emotional, bold claim, curiosity gap). The first 1-2 seconds must grab attention.
+- Start MUST be at a natural sentence/dialogue start (never mid-word/mid-sentence).
+- End MUST be at a natural sentence/dialogue end or pause (never cut someone off mid-word).
 - The segment must make sense on its own (no missing context).
 - Prefer a segment with a clear payoff/punchline/insight.
 - Hook text must be <= 8 words, punchy, no hashtags.
@@ -1181,13 +1704,14 @@ TRANSCRIPT:
     if data is None:
         raise RuntimeError(f"All LLM models failed. Last error: {last_err}")
 
-    start = clamp(float(data["start"]), 0, max(0, video_duration - 5))
-    end = clamp(float(data["end"]), start + MIN_DURATION, min(video_duration, start + MAX_DURATION))
-    # Make sure duration is within bounds
-    if end - start > MAX_DURATION:
-        end = start + MAX_DURATION
-    if end - start < MIN_DURATION and video_duration >= MIN_DURATION:
-        end = min(video_duration, start + MIN_DURATION)
+    low = min(low, video_duration)
+    high = min(high, video_duration)
+    if high < low:
+        low = high
+    start = clamp(float(data["start"]), 0, max(0.0, video_duration - low))
+    window_high = min(high, video_duration - start)
+    window_low = min(low, window_high)
+    end = clamp(float(data["end"]), start + window_low, start + window_high)
 
     plan = SegmentPlan(
         start=start,
@@ -1209,7 +1733,7 @@ def collect_words(transcript: dict, seg_start: float, seg_end: float) -> List[Wo
     raw_words = transcript.get("words") or []
     if raw_words:
         for w in raw_words:
-            text = (w.get("word") or w.get("text") or "").strip()
+            text = clean_caption_text(w.get("word") or w.get("text") or "")
             if not text:
                 continue
             ws = float(w.get("start", 0))
@@ -1226,7 +1750,7 @@ def collect_words(transcript: dict, seg_start: float, seg_end: float) -> List[Wo
         se = float(s.get("end", ss + 1))
         if se < seg_start or ss > seg_end:
             continue
-        text = (s.get("text") or "").strip()
+        text = clean_caption_text(s.get("text") or "")
         if not text:
             continue
         tokens = text.split()
@@ -1434,16 +1958,18 @@ def render_caption_image(
     highlight: Optional[str] = None,
 ) -> Image.Image:
     """Render a clean subtitle caption (small, no background box)."""
-    max_chars = 48
-    wrapped = textwrap.fill(text.strip(), width=max_chars)
-    lines = wrapped.split("\n")
-
+    text = clean_caption_text(text)
+    stroke = 1 if _needs_unicode_font(text) else 2
     dummy = Image.new("RGBA", (width, 300), (0, 0, 0, 0))
     draw = ImageDraw.Draw(dummy)
+    lines = wrap_text_for_width(text, draw, font, width - 24, stroke_width=stroke)
+    if not lines:
+        lines = [" "]
+
     line_sizes = []
     max_w = 0
     for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=2)
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke)
         lw = bbox[2] - bbox[0]
         lh = bbox[3] - bbox[1]
         line_sizes.append((lw, lh))
@@ -1459,22 +1985,25 @@ def render_caption_image(
         x = (width - lw) // 2
         # Outline/shadow for readability (no background box)
         draw.text((x + 1, y + 1), line, font=font, fill=(0, 0, 0, 200))
-        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0, 220))
+        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255), stroke_width=stroke, stroke_fill=(0, 0, 0, 220))
         y += lh + 8
     return img
 
 
 def render_hook_image(text: str, width: int, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> Image.Image:
     """Render the hook as a bold banner near the top."""
-    wrapped = textwrap.fill(text.strip().upper(), width=18)
-    lines = wrapped.split("\n")
-
+    text = clean_caption_text(text)
+    stroke = 3 if _needs_unicode_font(text) else 5
     dummy = Image.new("RGBA", (width, 500), (0, 0, 0, 0))
     draw = ImageDraw.Draw(dummy)
+    lines = wrap_text_for_width(text.upper(), draw, font, width - 160, stroke_width=stroke)
+    if not lines:
+        lines = [""]
+
     line_sizes = []
     max_w = 0
     for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=5)
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke)
         lw, lh = bbox[2] - bbox[0], bbox[3] - bbox[1]
         line_sizes.append((lw, lh))
         max_w = max(max_w, lw)
@@ -1499,7 +2028,7 @@ def render_hook_image(text: str, width: int, font: ImageFont.FreeTypeFont | Imag
         lw, lh = line_sizes[i]
         x = (width - lw) // 2
         # Accent color for hook (yellow) for punch
-        draw.text((x, y), line, font=font, fill=(255, 230, 50, 255), stroke_width=5, stroke_fill=(0, 0, 0, 255))
+        draw.text((x, y), line, font=font, fill=(255, 230, 50, 255), stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
         y += lh + 10
     return img
 
@@ -1518,6 +2047,7 @@ def build_short(
     show_captions: bool = True,
     color_enhance: bool = True,
     end_image_path: Optional[str] = None,
+    ending_gap: float = ENDING_GAP_SECONDS,
 ):
     src = VideoFileClip(video_path).subclip(plan.start, plan.end)
     duration = src.duration
@@ -1710,6 +2240,7 @@ def build_short(
 
     # Optional end image (appended)
     end_clip = None
+
     if end_image_path and os.path.exists(end_image_path):
         try:
             from moviepy.editor import concatenate_videoclips
@@ -1729,8 +2260,13 @@ def build_short(
     print("[5/5] Exporting video...")
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    export_path = str(out)
+    gap_tmp_path = None
+    if ending_gap and ending_gap > 0:
+        gap_tmp_path = str(out.with_suffix(".main_tmp.mp4"))
+        export_path = gap_tmp_path
     final.write_videofile(
-        str(out),
+        export_path,
         fps=30,
         codec="libx264",
         audio_codec="aac",
@@ -1741,6 +2277,38 @@ def build_short(
         ffmpeg_params=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
         logger="bar",
     )
+
+    # Append an ending gap by freezing the last frame and padding silence.
+    # Done via ffmpeg (not MoviePy concatenation) to avoid MoviePy audio-reader
+    # issues and to guarantee no extra dialogue is pulled in after the cut.
+    if gap_tmp_path:
+        gap_sec = float(ending_gap)
+        cmd = [
+            "ffmpeg", "-y", "-i", gap_tmp_path,
+            "-vf", f"tpad=stop_mode=clone:stop_duration={gap_sec}",
+            "-af", f"apad=pad_dur={gap_sec}",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", "-pix_fmt", "yuv420p",
+            str(out),
+        ]
+        print(f"      Adding {gap_sec:.1f}s ending gap (freeze last frame + silence)...")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError((res.stderr or res.stdout or "ffmpeg failed")[-1200:])
+            try:
+                os.remove(gap_tmp_path)
+            except OSError:
+                pass
+            print(f"      Ending gap appended ({gap_sec:.1f}s).")
+        except Exception as e:
+            print(f"      Warning: could not append ending gap ({e}). Exported without gap.")
+            try:
+                if not out.exists() and os.path.exists(gap_tmp_path):
+                    os.replace(gap_tmp_path, str(out))
+            except OSError:
+                pass
 
     # Cleanup
     src.close()
@@ -1767,11 +2335,12 @@ def build_short(
 # CLI
 # -----------------------------
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Generate a viral YouTube Short from a raw MP4 using a free/universal AI setup (OpenRouter LLM + local Whisper ASR by default).")
+    p = argparse.ArgumentParser(description="Generate a viral YouTube Short from a raw MP4 using Cloudflare Workers AI + Cloudflare Whisper ASR by default.")
     p.add_argument("--input", "-i", default=None, help="Path to input video (optional). If omitted, auto-picks a video from input/")
     p.add_argument("--output", "-o", default="output/short.mp4", help="Output MP4 path")
+    p.add_argument("--transcript", "-t", default=None, help="Reuse a saved transcript JSON instead of re-transcribing")
     p.add_argument("--logo", "-l", default=None, help="Path to logo image (PNG recommended, optional)")
-    p.add_argument("--duration", "-d", type=int, default=TARGET_DURATION, help="Target short duration in seconds (default: 45)")
+    p.add_argument("--duration", "-d", type=int, default=TARGET_DURATION, help="Target short duration; actual clip may vary +/-15s to finish dialogue (default: 45, max: 60)")
     p.add_argument("--no-llm", action="store_true", help="Skip LLM; use heuristic segment selection")
     p.add_argument("--keep-dimensions", action="store_true", help="Keep original video dimensions (no 9:16 crop)")
     p.add_argument("--multi-clip", action="store_true", help="Pick and stitch multiple best dialogue clips from different timings")
@@ -1779,6 +2348,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-captions", action="store_true", help="Disable burned-in captions/subtitles")
     p.add_argument("--no-enhance", action="store_true", help="Disable auto color/temperature enhancement")
     p.add_argument("--end-image", default=None, help="End image to append (default: input/endimg.png if present)")
+    p.add_argument("--ending-gap", type=float, default=ENDING_GAP_SECONDS, help=f"Seconds of silence to hold after the last spoken word (default: {ENDING_GAP_SECONDS:g}; 0 disables)")
     return p.parse_args()
 
 
@@ -1794,6 +2364,9 @@ def find_input_video() -> str | None:
             if not (f.is_file() and f.suffix.lower() in exts):
                 continue
             name = f.name.lower()
+            # Ignore MoviePy/ffmpeg temp artifacts (e.g. *TEMP_MPY_wvf_snd.mp4)
+            if "temp_mpy" in name or name.endswith(".tmp.mp4") or name.startswith("tmp"):
+                continue
             looks_generated = (
                 name in {"short.mp4", "output.mp4", "final.mp4"}
                 or name.startswith(("short_", "output_", "final_"))
@@ -1830,6 +2403,7 @@ def main():
     config = get_ai_config()
     client = ensure_client(config)
     print(f"Using LLM API: {config['base_url']}")
+    print(f"  Provider: {config['provider']}")
     print(f"  LLM: {config['llm_model']}")
     print(f"  Fallback models: {', '.join(config['llm_models'])}")
     print(f"  ASR: {config['asr_mode']} ({config['asr_model']})")
@@ -1840,8 +2414,15 @@ def main():
     probe.close()
     print(f"Input: {input_path} ({video_duration:.1f}s)")
 
-    # 1) Transcribe
-    transcript = transcribe_video(client, config, input_path)
+    # 1) Transcribe (or reuse a saved transcript to avoid re-uploading audio)
+    if args.transcript:
+        if not os.path.exists(args.transcript):
+            raise SystemExit(f"Transcript not found: {args.transcript}")
+        with open(args.transcript, encoding="utf-8") as f:
+            transcript = json.load(f)
+        print(f"Reusing transcript: {args.transcript}")
+    else:
+        transcript = transcribe_video(client, config, input_path)
     # Fix missing segment end timestamps (some ASR models don't return them)
     for seg in transcript.get("segments", []):
         if float(seg.get("end", 0)) <= float(seg.get("start", 0)):
@@ -2051,6 +2632,7 @@ def main():
         show_captions=show_captions_final,
         color_enhance=not args.no_enhance,
         end_image_path=end_image_path,
+        ending_gap=args.ending_gap,
     )
     if stitch_temp and os.path.exists(stitch_temp):
         try:

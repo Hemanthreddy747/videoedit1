@@ -589,6 +589,7 @@ def main():
     config = get_ai_config()
     client = ensure_client(config)
     print(f"Using LLM API: {config['base_url']}")
+    print(f"  Provider: {config['provider']}")
     print(f"  LLM: {config['llm_model']}")
     print(f"  ASR: {config['asr_mode']} ({config['asr_model']})")
 
